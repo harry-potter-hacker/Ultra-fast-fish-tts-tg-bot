@@ -21,6 +21,8 @@ TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
 
 _RUNTIME_KEYS: List[str] = []
 _RUNTIME_KEYS_LOCK = threading.Lock()
+_LAST_KEYS_FETCH = 0.0
+_KEYS_CACHE_TTL = 30.0
 
 
 def _supabase_config() -> tuple[str, str]:
@@ -52,7 +54,7 @@ def _fetch_supabase_keys() -> Optional[List[str]]:
             f"{url}/rest/v1/fish_api_keys",
             params={"select": "api_key", "order": "created_at.asc"},
             headers=_supabase_headers(key),
-            timeout=15,
+            timeout=10,
         )
         if resp.status_code == 200:
             rows = resp.json()
@@ -138,6 +140,7 @@ def _env_api_keys() -> List[str]:
 
 def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> List[str]:
     """Add, replace, or clear Fish Audio API keys at runtime and sync to Supabase."""
+    global _LAST_KEYS_FETCH
     incoming = (
         _parse_keys_raw(keys_input)
         if isinstance(keys_input, (list, tuple, set))
@@ -170,28 +173,35 @@ def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> L
 
         _RUNTIME_KEYS.clear()
         _RUNTIME_KEYS.extend(updated)
+        _LAST_KEYS_FETCH = time.time()
         return list(_RUNTIME_KEYS)
 
 
 def get_api_keys() -> List[str]:
-    """Return merged keys from environment, Supabase, and runtime memory."""
-    merged: List[str] = []
+    """Return merged keys with a 30s memory cache to eliminate Supabase overhead."""
+    global _LAST_KEYS_FETCH
+    now = time.time()
 
-    for k in _env_api_keys():
-        if k not in merged:
-            merged.append(k)
+    with _RUNTIME_KEYS_LOCK:
+        if _RUNTIME_KEYS and (now - _LAST_KEYS_FETCH) < _KEYS_CACHE_TTL:
+            merged = list(_env_api_keys())
+            for k in _RUNTIME_KEYS:
+                if k not in merged:
+                    merged.append(k)
+            return merged
 
     sb_keys = _fetch_supabase_keys()
     with _RUNTIME_KEYS_LOCK:
         if sb_keys is not None:
             _RUNTIME_KEYS.clear()
             _RUNTIME_KEYS.extend(sb_keys)
+            _LAST_KEYS_FETCH = time.time()
 
+        merged = list(_env_api_keys())
         for k in _RUNTIME_KEYS:
             if k not in merged:
                 merged.append(k)
-
-    return merged
+        return merged
 
 
 def mask_key(key: str) -> str:
@@ -265,10 +275,10 @@ def _synthesize_chunk_with_retry(
     voice_id: str,
     api_keys: List[str],
     start_key_index: int = 0,
-    max_rounds: int = 3,
-    timeout_sec: int = 45,
+    max_rounds: int = 2,
+    timeout_sec: int = 18,
 ) -> tuple[bytes, int]:
-    """Rotate across available API keys with backoff retries on transient errors."""
+    """Fast-failover rotation across API keys so one slow key never stalls a batch."""
     valid_keys = [k.strip() for k in api_keys if k and k.strip()]
     if not valid_keys:
         raise RuntimeError("No valid Fish Audio API keys found.")
@@ -322,7 +332,7 @@ def _synthesize_chunk_with_retry(
         key_cursor = (key_cursor + 1) % num_keys
 
         if round_idx < max_rounds - 1:
-            sleep_time = min(20, (2 * (round_idx + 1))) + random.uniform(0.2, 1.0)
+            sleep_time = 1.0 + random.uniform(0.1, 0.5)
             time.sleep(sleep_time)
 
     raise RuntimeError(f"All API keys failed for chunk. Last error: {last_error}")
@@ -334,15 +344,15 @@ def synthesize_single_chunk(
     start_key_index: int = 0,
     api_keys: Optional[List[str]] = None,
 ) -> bytes:
-    """Synthesize one chunk using runtime/Supabase keys for distributed workers."""
+    """Synthesize one chunk using cached keys for distributed workers."""
     keys = api_keys if api_keys is not None else get_api_keys()
     audio_bytes, _ = _synthesize_chunk_with_retry(
         chunk_text=chunk_text,
         voice_id=voice_id.strip(),
         api_keys=keys,
         start_key_index=start_key_index,
-        max_rounds=3,
-        timeout_sec=45,
+        max_rounds=2,
+        timeout_sec=18,
     )
     return audio_bytes
 
@@ -406,8 +416,8 @@ def generate_stitched_audio(
                 voice_id=voice_id.strip(),
                 api_keys=api_keys,
                 start_key_index=key_idx,
-                max_rounds=3,
-                timeout_sec=45,
+                max_rounds=2,
+                timeout_sec=18,
             )
             mp3_parts[idx] = mp3_bytes
     else:
@@ -419,8 +429,8 @@ def generate_stitched_audio(
                 voice_id=voice_id.strip(),
                 api_keys=api_keys,
                 start_key_index=start_idx,
-                max_rounds=3,
-                timeout_sec=45,
+                max_rounds=2,
+                timeout_sec=18,
             )
             return idx, audio_bytes
 
