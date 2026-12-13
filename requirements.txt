@@ -1,8 +1,5 @@
 fastapi
-uvicorn
-requests
-supabase
-pydub
+uvicorn[standard]
 python-dotenv
-audioop-lts; python_version >= "3.13"
-
+pydub
+requests
