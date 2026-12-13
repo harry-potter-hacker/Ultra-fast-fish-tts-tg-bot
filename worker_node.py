@@ -1,11 +1,12 @@
 import base64
+from contextlib import asynccontextmanager
 import io
 import os
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask
+from fastapi import FastAPI
 from pydub import AudioSegment
 import requests
 from supabase import create_client
@@ -18,12 +19,6 @@ WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"
 SILENCE_PAUSE_MS = 250
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-app = Flask(__name__)
-
-
-@app.route("/")
-def health():
-    return {"status": "worker_ok", "worker_id": WORKER_ID}, 200
 
 
 def get_runtime_config():
@@ -202,7 +197,15 @@ def worker_loop():
             time.sleep(2.0)
 
 
-if __name__ == "__main__":
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     threading.Thread(target=worker_loop, daemon=True).start()
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+def health():
+    return {"status": "worker_ok", "worker_id": WORKER_ID}
