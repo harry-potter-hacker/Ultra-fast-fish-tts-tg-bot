@@ -1,211 +1,333 @@
 import base64
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
 import os
 import threading
 import time
+from typing import Optional
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import FastAPI
-from pydub import AudioSegment
 import requests
-from supabase import create_client
+from tts_engine import get_api_keys, stitch_mp3_chunks, synthesize_single_chunk
 
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"
-SILENCE_PAUSE_MS = 250
+app = FastAPI(title="Telegram TTS Distributed Worker Node")
 
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+WORKER_CONCURRENCY = max(1, min(15, int(os.getenv("DEFAULT_MAX_WORKERS", "6"))))
+WORKER_ID = f"vps-{uuid.uuid4().hex[:8]}"
+
+STARTED_LOCK = threading.Lock()
+WORKER_STARTED = False
 
 
-def get_runtime_config():
-    keys_res = supabase.table("fish_api_keys").select("api_key").execute()
-    api_keys = [r["api_key"] for r in (keys_res.data or []) if r.get("api_key")]
+def _supabase_config() -> tuple[str, str]:
+    url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    key = (
+        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or os.getenv("SUPABASE_KEY")
+        or os.getenv("SUPABASE_ANON_KEY")
+        or ""
+    ).strip()
+    return url, key
 
-    settings_res = (
-        supabase.table("bot_settings")
-        .select("value")
-        .eq("key", "chunk_workers")
-        .execute()
-    )
-    chunk_workers = 6
-    if settings_res.data:
+
+def _supabase_headers(key: str, prefer: str = "return=representation") -> dict:
+    return {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Prefer": prefer,
+    }
+
+
+def _get_dynamic_concurrency() -> int:
+    url, key = _supabase_config()
+    if url and key:
         try:
-            chunk_workers = max(1, min(15, int(settings_res.data[0]["value"])))
-        except ValueError:
-            pass
-    return api_keys, chunk_workers
-
-
-def synthesize_single_chunk(text: str, voice_id: str, api_keys: list[str], start_idx: int) -> bytes:
-    if not api_keys:
-        raise RuntimeError("Supabase me koi Fish Audio API key nahi mili.")
-
-    total_keys = len(api_keys)
-    last_err = None
-
-    for attempt in range(total_keys):
-        key = api_keys[(start_idx + attempt) % total_keys]
-        try:
-            resp = requests.post(
-                "https://api.fish.audio/v1/tts",
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": text,
-                    "reference_id": voice_id,
-                    "format": "mp3",
-                    "mp3_bitrate": 128,
-                    "latency": "balanced",
-                },
-                timeout=45,
+            resp = requests.get(
+                f"{url}/rest/v1/bot_settings",
+                params={"key": "eq.chunk_workers", "select": "value"},
+                headers=_supabase_headers(key),
+                timeout=10,
             )
-            if resp.status_code == 200 and resp.content:
-                return resp.content
-            last_err = f"HTTP {resp.status_code}: {resp.text[:120]}"
-        except Exception as exc:
-            last_err = str(exc)
-
-    raise RuntimeError(f"Saari API keys fail ho gayin: {last_err}")
+            if resp.status_code == 200 and resp.json():
+                return max(1, min(15, int(resp.json()[0]["value"])))
+        except Exception:
+            pass
+    return WORKER_CONCURRENCY
 
 
-def stitch_and_send_job(job_id: str):
-    job_res = supabase.table("tts_jobs").select("*").eq("id", job_id).single().execute()
-    job = job_res.data
-    if not job:
+def _send_telegram_message(chat_id: str, text: str):
+    if not BOT_TOKEN or not chat_id:
         return
-
-    chunks_res = (
-        supabase.table("tts_chunks")
-        .select("chunk_index, audio_b64")
-        .eq("job_id", job_id)
-        .order("chunk_index", desc=False)
-        .execute()
-    )
-    rows = chunks_res.data or []
-    if not rows:
-        return
-
-    combined = AudioSegment.empty()
-    silence = AudioSegment.silent(duration=SILENCE_PAUSE_MS)
-
-    for idx, row in enumerate(rows):
-        mp3_bytes = base64.b64decode(row["audio_b64"])
-        seg = AudioSegment.from_file(io.BytesIO(mp3_bytes), format="mp3")
-        combined += seg
-        if idx < len(rows) - 1:
-            combined += silence
-
-    out_buf = io.BytesIO()
-    combined.export(out_buf, format="mp3", bitrate="128k")
-    out_buf.seek(0)
-    final_mp3 = out_buf.read()
-
-    output_filename = job["output_filename"]
-    source_filename = job["source_filename"]
-    voice_label = job["voice_label"]
-    chat_id = job["notify_chat_id"]
-    caption = f"✅ {output_filename} ({voice_label})"
-
-    tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio"
-    requests.post(
-        tg_url,
-        data={"chat_id": chat_id, "caption": caption},
-        files={"audio": (output_filename, final_mp3, "audio/mpeg")},
-        timeout=60,
-    )
-
-    if TELEGRAM_CHANNEL_ID:
+    try:
         requests.post(
-            tg_url,
-            data={"chat_id": TELEGRAM_CHANNEL_ID, "caption": caption},
-            files={"audio": (output_filename, final_mp3, "audio/mpeg")},
-            timeout=60,
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text[:4000]},
+            timeout=20,
         )
-        doc_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
-        requests.post(
-            doc_url,
-            data={"chat_id": TELEGRAM_CHANNEL_ID},
+    except Exception:
+        pass
+
+
+def _send_audio_to_target(
+    target_chat_id: str,
+    audio_bytes: bytes,
+    filename: str,
+    title: str,
+    caption: str,
+) -> tuple[bool, Optional[str]]:
+    if not BOT_TOKEN or not target_chat_id:
+        return False, "BOT_TOKEN or target chat_id missing."
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendAudio"
+    try:
+        resp = requests.post(
+            url,
+            data={
+                "chat_id": target_chat_id,
+                "title": title[:64],
+                "caption": caption[:1024],
+            },
             files={
-                "document": (
-                    source_filename,
-                    job["script_text"].encode("utf-8"),
-                    "text/plain",
-                )
+                "audio": (filename, audio_bytes, "audio/mpeg"),
+            },
+            timeout=180,
+        )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            return True, None
+        return False, f"sendAudio failed ({resp.status_code}): {resp.text[:200]}"
+    except Exception as exc:
+        return False, f"Upload error: {exc}"
+
+
+def _send_txt_to_target(
+    target_chat_id: str,
+    script_text: str,
+    source_filename: str,
+    caption: str,
+) -> tuple[bool, Optional[str]]:
+    if not BOT_TOKEN or not target_chat_id:
+        return False, "BOT_TOKEN or target chat_id missing."
+
+    clean_name = os.path.basename((source_filename or "script.txt").strip())
+    if not clean_name.lower().endswith(".txt"):
+        base = os.path.splitext(clean_name)[0] or "script"
+        clean_name = f"{base}.txt"
+
+    txt_stream = io.BytesIO(script_text.encode("utf-8"))
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
+    try:
+        resp = requests.post(
+            url,
+            data={
+                "chat_id": target_chat_id,
+                "caption": caption[:1024],
+            },
+            files={
+                "document": (clean_name, txt_stream, "text/plain"),
             },
             timeout=60,
         )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            return True, None
+        return False, f"sendDocument failed ({resp.status_code}): {resp.text[:200]}"
+    except Exception as exc:
+        return False, f"TXT upload error: {exc}"
 
-    supabase.table("tts_chunks").delete().eq("job_id", job_id).execute()
-    supabase.table("tts_jobs").delete().eq("id", job_id).execute()
+
+def _stitch_and_deliver_job(job_id: str):
+    url, key = _supabase_config()
+    if not url or not key:
+        return
+
+    job_resp = requests.get(
+        f"{url}/rest/v1/tts_jobs",
+        params={"id": f"eq.{job_id}", "select": "*"},
+        headers=_supabase_headers(key),
+        timeout=20,
+    )
+    if job_resp.status_code != 200 or not job_resp.json():
+        return
+    job = job_resp.json()[0]
+
+    chunks_resp = requests.get(
+        f"{url}/rest/v1/tts_chunks",
+        params={
+            "job_id": f"eq.{job_id}",
+            "select": "chunk_index,audio_b64",
+            "order": "chunk_index.asc",
+        },
+        headers=_supabase_headers(key),
+        timeout=30,
+    )
+    if chunks_resp.status_code != 200:
+        return
+
+    chunk_rows = chunks_resp.json()
+    if not chunk_rows:
+        return
+
+    mp3_parts = [base64.b64decode(r["audio_b64"]) for r in chunk_rows if r.get("audio_b64")]
+    audio_io = stitch_mp3_chunks(mp3_parts)
+    audio_bytes = audio_io.getvalue()
+
+    order_num = job["order_num"]
+    source_name = job["source_filename"]
+    out_name = job["output_filename"]
+    voice_label = job["voice_label"]
+    script_text = job["script_text"]
+    notify_chat_id = job.get("notify_chat_id")
+
+    base_title = os.path.splitext(out_name)[0]
+    caption = (
+        f"Episode #{order_num}: {source_name}\n"
+        f"Voice: {voice_label}\n"
+        f"File: {out_name}"
+    )
+    txt_caption = (
+        f"Script #{order_num}: {source_name}\n"
+        f"Voice: {voice_label}"
+    )
+
+    bot_chat_ok = False
+    bot_chat_err = None
+    if notify_chat_id:
+        bot_chat_ok, bot_chat_err = _send_audio_to_target(
+            target_chat_id=notify_chat_id,
+            audio_bytes=audio_bytes,
+            filename=out_name,
+            title=base_title,
+            caption=caption,
+        )
+
+    channel_note = ""
+    if CHANNEL_ID:
+        ch_ok, ch_err = _send_audio_to_target(
+            target_chat_id=CHANNEL_ID,
+            audio_bytes=audio_bytes,
+            filename=out_name,
+            title=base_title,
+            caption=caption,
+        )
+        txt_ok, txt_err = _send_txt_to_target(
+            target_chat_id=CHANNEL_ID,
+            script_text=script_text,
+            source_filename=source_name,
+            caption=txt_caption,
+        )
+        parts_note = [
+            "Channel audio: ok" if ch_ok else f"Channel audio err: {ch_err}",
+            "Channel .txt: ok" if txt_ok else f"Channel .txt err: {txt_err}",
+        ]
+        channel_note = " | " + " | ".join(parts_note)
+
+    if notify_chat_id and not bot_chat_ok:
+        _send_telegram_message(
+            notify_chat_id,
+            f"Completed #{order_num} ({out_name}), par audio send error: {bot_chat_err}{channel_note}",
+        )
+    elif notify_chat_id and channel_note:
+        _send_telegram_message(
+            notify_chat_id,
+            f"Completed #{order_num} ({out_name}){channel_note}",
+        )
+
+    requests.delete(
+        f"{url}/rest/v1/tts_chunks",
+        params={"job_id": f"eq.{job_id}"},
+        headers=_supabase_headers(key),
+        timeout=20,
+    )
+    requests.delete(
+        f"{url}/rest/v1/tts_jobs",
+        params={"id": f"eq.{job_id}"},
+        headers=_supabase_headers(key),
+        timeout=20,
+    )
 
 
-def worker_loop():
+def _distributed_worker_loop():
     while True:
         try:
-            api_keys, chunk_workers = get_runtime_config()
-            if not api_keys:
+            url, key = _supabase_config()
+            api_keys = get_api_keys()
+            if not url or not key or not api_keys:
                 time.sleep(3)
                 continue
 
-            claim_res = supabase.rpc(
-                "claim_next_tts_chunks",
-                {
-                    "p_worker_id": WORKER_ID,
-                    "p_limit": chunk_workers,
-                },
-            ).execute()
-
-            chunks = claim_res.data or []
-            if not chunks:
-                time.sleep(1.0)
+            limit_now = _get_dynamic_concurrency()
+            claim_resp = requests.post(
+                f"{url}/rest/v1/rpc/claim_next_tts_chunks",
+                headers=_supabase_headers(key),
+                json={"p_worker_id": WORKER_ID, "p_limit": limit_now},
+                timeout=20,
+            )
+            if claim_resp.status_code != 200:
+                time.sleep(2)
                 continue
 
-            def process_one(c):
+            chunks = claim_resp.json() or []
+            if not chunks:
+                time.sleep(0.8)
+                continue
+
+            def _process_chunk(c):
                 audio_bytes = synthesize_single_chunk(
-                    text=c["chunk_text"],
+                    chunk_text=c["chunk_text"],
                     voice_id=c["voice_id"],
+                    start_key_index=int(c.get("chunk_index", 0)),
                     api_keys=api_keys,
-                    start_idx=c["chunk_index"],
                 )
                 audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
-                done_res = supabase.rpc(
-                    "complete_tts_chunk",
-                    {"p_chunk_id": c["id"], "p_audio_b64": audio_b64},
-                ).execute()
-                return done_res.data or []
+                done_resp = requests.post(
+                    f"{url}/rest/v1/rpc/complete_tts_chunk",
+                    headers=_supabase_headers(key),
+                    json={"p_chunk_id": c["id"], "p_audio_b64": audio_b64},
+                    timeout=30,
+                )
+                if done_resp.status_code == 200:
+                    return done_resp.json() or []
+                return []
 
-            completed_job_ids = set()
+            completed_jobs = set()
             with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-                futures = [pool.submit(process_one, c) for c in chunks]
+                futures = [pool.submit(_process_chunk, c) for c in chunks]
                 for fut in as_completed(futures):
                     res_rows = fut.result()
                     for r in res_rows:
                         if r.get("is_job_complete"):
-                            completed_job_ids.add(r["job_id"])
+                            completed_jobs.add(r["job_id"])
 
-            for jid in completed_job_ids:
-                stitch_and_send_job(jid)
+            for jid in completed_jobs:
+                _stitch_and_deliver_job(jid)
 
         except Exception as exc:
-            print(f"[{WORKER_ID}] Error: {exc}", flush=True)
-            time.sleep(2.0)
+            print(f"[{WORKER_ID}] Worker loop error: {exc}", flush=True)
+            time.sleep(2)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    threading.Thread(target=worker_loop, daemon=True).start()
-    yield
+def _ensure_worker_started():
+    global WORKER_STARTED
+    with STARTED_LOCK:
+        if not WORKER_STARTED:
+            threading.Thread(target=_distributed_worker_loop, daemon=True).start()
+            WORKER_STARTED = True
 
 
-app = FastAPI(lifespan=lifespan)
+@app.on_event("startup")
+def on_startup():
+    _ensure_worker_started()
 
 
 @app.get("/")
 def health():
-    return {"status": "worker_ok", "worker_id": WORKER_ID}
+    _ensure_worker_started()
+    return {
+        "status": "ok",
+        "mode": "distributed_worker",
+        "worker_id": WORKER_ID,
+        "concurrency": _get_dynamic_concurrency(),
+        "active_keys": len(get_api_keys()),
+    }
