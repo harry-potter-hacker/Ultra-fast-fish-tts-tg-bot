@@ -1,9 +1,10 @@
+from contextlib import asynccontextmanager
 import os
 import re
 import threading
 import time
 import urllib.parse
-from flask import Flask
+from fastapi import FastAPI
 import requests
 from supabase import create_client
 from tts_engine import split_text_into_chunks
@@ -18,9 +19,6 @@ ALLOWED_USER_IDS = {
 }
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-app = Flask(__name__)
-
-# User-wise temporary staging for uploaded .txt files before voice selection
 PENDING_UPLOADS: dict[str, list[dict]] = {}
 
 
@@ -186,4 +184,193 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
 
     elif cmd == "/clear":
         PENDING_UPLOADS.pop(user_id, None)
-        tg_api
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "🗑️ Pending staged files clear kar di gayi hain."})
+
+    elif cmd == "/addvoice":
+        if len(parts) < 3:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "Usage: `/addvoice <Label> <voice_id>`", "parse_mode": "Markdown"})
+            return
+        voice_id = parts[-1].strip()
+        label = " ".join(parts[1:-1]).strip()
+        supabase.table("tts_voices").upsert(
+            {"label": label, "voice_id": voice_id}, on_conflict="label"
+        ).execute()
+        tg_api("sendMessage", {"chat_id": chat_id, "text": f"✅ Voice saved: **{label}** (`{voice_id}`)", "parse_mode": "Markdown"})
+
+    elif cmd == "/delvoice":
+        if len(parts) < 2:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "Usage: `/delvoice <Label>`", "parse_mode": "Markdown"})
+            return
+        label = " ".join(parts[1:]).strip()
+        supabase.table("tts_voices").delete().eq("label", label).execute()
+        tg_api("sendMessage", {"chat_id": chat_id, "text": f"🗑️ Voice deleted: **{label}**", "parse_mode": "Markdown"})
+
+    elif cmd == "/voices":
+        voices = get_voices()
+        if not voices:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Koi voice saved nahi hai. `/addvoice` se add karein."})
+            return
+        lines = ["🎙️ **Saved Voices:**\n"] + [f"• **{v['label']}**: `{v['voice_id']}`" for v in voices]
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"})
+
+    elif cmd == "/addkey":
+        keys = [k.strip() for k in parts[1:] if k.strip()]
+        if not keys:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "Usage: `/addkey <key1> <key2> ...`", "parse_mode": "Markdown"})
+            return
+        rows = [{"api_key": k} for k in keys]
+        supabase.table("fish_api_keys").upsert(rows, on_conflict="api_key").execute()
+        tg_api("sendMessage", {"chat_id": chat_id, "text": f"✅ {len(keys)} API key(s) added/updated."})
+
+    elif cmd == "/delkey":
+        if len(parts) < 2:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "Usage: `/delkey <api_key>`", "parse_mode": "Markdown"})
+            return
+        key = parts[1].strip()
+        supabase.table("fish_api_keys").delete().eq("api_key", key).execute()
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "🗑️ API key deleted."})
+
+    elif cmd == "/keys":
+        res = supabase.table("fish_api_keys").select("api_key").execute()
+        keys = [r["api_key"] for r in (res.data or [])]
+        masked = [f"`{k[:6]}...{k[-4:]}`" if len(k) > 10 else "`***`" for k in keys]
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"🔑 Total Saved API Keys: **{len(keys)}**\n" + ("\n".join(masked) if masked else ""),
+                "parse_mode": "Markdown",
+            },
+        )
+
+
+def handle_document(chat_id: str, user_id: str, doc: dict):
+    file_name = doc.get("file_name", "script.txt")
+    if not file_name.lower().endswith(".txt"):
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Sirf `.txt` files bhejein."})
+        return
+
+    file_id = doc["file_id"]
+    file_info = tg_api("getFile", {"file_id": file_id})
+    file_path = file_info["result"]["file_path"]
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    script_text = requests.get(dl_url, timeout=30).content.decode("utf-8", errors="ignore").strip()
+
+    if not script_text:
+        tg_api("sendMessage", {"chat_id": chat_id, "text": f"⚠️ `{file_name}` khaali hai."})
+        return
+
+    PENDING_UPLOADS.setdefault(user_id, []).append(
+        {"source_filename": file_name, "script_text": script_text}
+    )
+    count = len(PENDING_UPLOADS[user_id])
+    kb = build_voice_keyboard(prefix="queue_all")
+
+    if not kb["inline_keyboard"]:
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"📄 `{file_name}` staged, lekin koi voice saved nahi hai. Pehle `/addvoice <Label> <voice_id>` se voice add karein.",
+                "parse_mode": "Markdown",
+            },
+        )
+        return
+
+    tg_api(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": f"📄 `{file_name}` staged (**{count}** file(s) ready).\nSabhi ko ek saath queue karne ke liye voice chunein:",
+            "parse_mode": "Markdown",
+            "reply_markup": kb,
+        },
+    )
+
+
+def handle_callback(callback_query: dict):
+    cb_id = callback_query["id"]
+    user_id = str(callback_query["from"]["id"])
+    chat_id = str(callback_query["message"]["chat"]["id"])
+    data = callback_query.get("data", "")
+
+    tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+
+    if data.startswith("queue_all:"):
+        raw = urllib.parse.unquote(data.split(":", 1)[1])
+        voice_label, voice_id = raw.split("|", 1)
+        staged = PENDING_UPLOADS.pop(user_id, [])
+        if not staged:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Koi pending file nahi bachi hai."})
+            return
+
+        total_chunks_all = 0
+        for item in staged:
+            out_name = make_output_filename(item["source_filename"], voice_label)
+            _, n_chunks = enqueue_script_to_supabase(
+                owner_uid=user_id,
+                source_filename=item["source_filename"],
+                output_filename=out_name,
+                voice_label=voice_label,
+                voice_id=voice_id,
+                script_text=item["script_text"],
+                notify_chat_id=chat_id,
+            )
+            total_chunks_all += n_chunks
+
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": (
+                    f"⚡ **{len(staged)} Script(s) Queued!**\n"
+                    f"• Voice: **{voice_label}**\n"
+                    f"• Total Chunks: **{total_chunks_all}**\n"
+                    "Workers ne parallel processing shuru kar di hai."
+                ),
+                "parse_mode": "Markdown",
+            },
+        )
+
+
+def polling_loop():
+    tg_api("deleteWebhook", {"drop_pending_updates": False})
+    offset = 0
+    while True:
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+            res = requests.get(url, params={"timeout": 25, "offset": offset}, timeout=35).json()
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    msg = upd["message"]
+                    uid = str(msg["from"]["id"])
+                    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+                        continue
+                    cid = str(msg["chat"]["id"])
+                    if "document" in msg:
+                        handle_document(cid, uid, msg["document"])
+                    elif "text" in msg:
+                        handle_text_command(cid, uid, msg["text"])
+                elif "callback_query" in upd:
+                    uid = str(upd["callback_query"]["from"]["id"])
+                    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+                        continue
+                    handle_callback(upd["callback_query"])
+        except Exception as exc:
+            print(f"[bot_server] Polling error: {exc}", flush=True)
+            time.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    threading.Thread(target=polling_loop, daemon=True).start()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+def health():
+    return {"status": "master_bot_ok"}
