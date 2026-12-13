@@ -12,14 +12,42 @@ from tts_engine import split_text_into_chunks
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-ALLOWED_USER_IDS = {
-    uid.strip()
-    for uid in os.getenv("ALLOWED_USER_IDS", "").split(",")
-    if uid.strip()
-}
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 PENDING_UPLOADS: dict[str, list[dict]] = {}
+
+
+def _get_owner_id() -> str:
+    return (os.getenv("OWNER_ID") or "").strip()
+
+
+def _is_owner(uid: str) -> bool:
+    owner_id = _get_owner_id()
+    return bool(owner_id and owner_id == str(uid).strip())
+
+
+def _get_allowed_users() -> set[str]:
+    res = supabase.table("allowed_users").select("user_id").execute()
+    db_users = {str(r["user_id"]).strip() for r in (res.data or []) if r.get("user_id")}
+    env_users = {
+        u.strip()
+        for u in os.getenv("ALLOWED_USER_IDS", "").split(",")
+        if u.strip()
+    }
+    owner_id = _get_owner_id()
+    if owner_id:
+        db_users.add(owner_id)
+    return db_users.union(env_users)
+
+
+def _is_authorized(uid: str) -> bool:
+    uid_str = str(uid).strip()
+    if _is_owner(uid_str):
+        return True
+    allowed = _get_allowed_users()
+    if not _get_owner_id() and not allowed:
+        return True
+    return uid_str in allowed
 
 
 def tg_api(method: str, payload: dict):
@@ -106,32 +134,94 @@ def build_voice_keyboard(prefix: str = "queue_all"):
 def handle_text_command(chat_id: str, user_id: str, text: str):
     parts = text.strip().split()
     cmd = parts[0].lower()
+    is_owner = _is_owner(user_id)
 
-    if cmd == "/start" or cmd == "/help":
+    # 1. Public / Allowed User Commands (Voice generation & basic queue check only)
+    if cmd in ["/start", "/help"]:
+        msg_text = (
+            "🚀 **Ultra-Fast Distributed TTS Bot Active**\n\n"
+            "**User Commands:**\n"
+            "• `.txt` script files bhejein aur voice select karein\n"
+            "• `/voices` — available voices dekhein\n"
+            "• `/status` — active queue progress dekhein\n"
+            "• `/clear` — apni staged files clear karein"
+        )
+        if is_owner:
+            msg_text += (
+                "\n\n**Owner Admin Commands:**\n"
+                "• `/workers <1-15>` — per-VPS concurrency set karein\n"
+                "• `/clearall` — database ki saari queue jobs clear karein\n"
+                "• `/addvoice <Label> <voice_id>` | `/delvoice <Label>`\n"
+                "• `/addkey <k1> <k2>...` | `/delkey <key>` | `/keys`\n"
+                "• `/adduser <id1,id2>` | `/removeuser <id>` | `/users`"
+            )
+        tg_api("sendMessage", {"chat_id": chat_id, "text": msg_text, "parse_mode": "Markdown"})
+        return
+
+    elif cmd == "/voices":
+        voices = get_voices()
+        if not voices:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Abhi koi voice available nahi hai."})
+            return
+        lines = ["🎙️ **Available Voices:**\n"] + [f"• **{v['label']}**" for v in voices]
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"})
+        return
+
+    elif cmd == "/status":
+        jobs = (
+            supabase.table("tts_jobs")
+            .select("source_filename, total_chunks, completed_chunks, status")
+            .order("order_num", desc=False)
+            .execute()
+            .data
+            or []
+        )
+        if not jobs:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "✅ Queue abhi khaali hai."})
+            return
+        lines = [f"📊 **Active Queue ({len(jobs)} jobs):**\n"]
+        for j in jobs[:20]:
+            lines.append(
+                f"• `{j['source_filename']}` — {j['completed_chunks']}/{j['total_chunks']} chunks ({j['status']})"
+            )
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"})
+        return
+
+    elif cmd == "/clear":
+        PENDING_UPLOADS.pop(user_id, None)
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "🗑️ Aapki pending staged files clear kar di gayi hain."})
+        return
+
+    # 2. Strict Owner-Only Commands
+    owner_only_cmds = {
+        "/workers",
+        "/clearall",
+        "/addvoice",
+        "/delvoice",
+        "/addkey",
+        "/delkey",
+        "/keys",
+        "/adduser",
+        "/allowuser",
+        "/addusers",
+        "/removeuser",
+        "/removeusers",
+        "/deluser",
+        "/users",
+    }
+
+    if cmd in owner_only_cmds and not is_owner:
         tg_api(
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": (
-                    "🚀 **Ultra-Fast Distributed TTS Bot Active**\n\n"
-                    "**Workflow:**\n"
-                    "• `.txt` script files bhejein aur voice select karein\n"
-                    "• `/workers <1-15>` — per-VPS chunk concurrency set karein\n"
-                    "• `/status` — active queue aur chunks progress dekhein\n"
-                    "• `/clear` — staged files clear karein\n\n"
-                    "**Voices & Keys Management:**\n"
-                    "• `/addvoice <Label> <voice_id>`\n"
-                    "• `/delvoice <Label>`\n"
-                    "• `/voices`\n"
-                    "• `/addkey <api_key1> <api_key2>...`\n"
-                    "• `/keys` — total saved API keys dekhein\n"
-                    "• `/delkey <api_key>`"
-                ),
+                "text": "🚫 Permission Denied: Ye command sirf Owner ke liye hai. Aap sirf `.txt` file bhej kar voice bana sakte hain.",
                 "parse_mode": "Markdown",
             },
         )
+        return
 
-    elif cmd == "/workers":
+    if cmd == "/workers":
         if len(parts) < 2 or not parts[1].isdigit():
             cur = (
                 supabase.table("bot_settings")
@@ -163,28 +253,11 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
             },
         )
 
-    elif cmd == "/status":
-        jobs = (
-            supabase.table("tts_jobs")
-            .select("source_filename, total_chunks, completed_chunks, status")
-            .order("order_num", desc=False)
-            .execute()
-            .data
-            or []
-        )
-        if not jobs:
-            tg_api("sendMessage", {"chat_id": chat_id, "text": "✅ Queue abhi khaali hai."})
-            return
-        lines = [f"📊 **Active Queue ({len(jobs)} jobs):**\n"]
-        for j in jobs[:20]:
-            lines.append(
-                f"• `{j['source_filename']}` — {j['completed_chunks']}/{j['total_chunks']} chunks ({j['status']})"
-            )
-        tg_api("sendMessage", {"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"})
-
-    elif cmd == "/clear":
-        PENDING_UPLOADS.pop(user_id, None)
-        tg_api("sendMessage", {"chat_id": chat_id, "text": "🗑️ Pending staged files clear kar di gayi hain."})
+    elif cmd == "/clearall":
+        supabase.table("tts_chunks").delete().neq("status", "none").execute()
+        supabase.table("tts_jobs").delete().neq("status", "none").execute()
+        PENDING_UPLOADS.clear()
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "🧹 Database ki saari purani aur active jobs clear kar di gayi hain!"})
 
     elif cmd == "/addvoice":
         if len(parts) < 3:
@@ -204,14 +277,6 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
         label = " ".join(parts[1:]).strip()
         supabase.table("tts_voices").delete().eq("label", label).execute()
         tg_api("sendMessage", {"chat_id": chat_id, "text": f"🗑️ Voice deleted: **{label}**", "parse_mode": "Markdown"})
-
-    elif cmd == "/voices":
-        voices = get_voices()
-        if not voices:
-            tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Koi voice saved nahi hai. `/addvoice` se add karein."})
-            return
-        lines = ["🎙️ **Saved Voices:**\n"] + [f"• **{v['label']}**: `{v['voice_id']}`" for v in voices]
-        tg_api("sendMessage", {"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"})
 
     elif cmd == "/addkey":
         keys = [k.strip() for k in parts[1:] if k.strip()]
@@ -243,6 +308,59 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
             },
         )
 
+    elif cmd in ["/adduser", "/allowuser", "/addusers"]:
+        if len(parts) < 2:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "Usage: `/adduser <id1,id2>` ya `/adduser <id>`", "parse_mode": "Markdown"})
+            return
+        raw_ids = " ".join(parts[1:]).replace(",", " ").split()
+        new_ids = [i.strip() for i in raw_ids if i.strip().isdigit()]
+        if not new_ids:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Valid numeric Telegram User ID daalein."})
+            return
+        rows = [{"user_id": i, "added_by": user_id} for i in new_ids]
+        supabase.table("allowed_users").upsert(rows, on_conflict="user_id").execute()
+        allowed = _get_allowed_users()
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"✅ {len(new_ids)} user(s) add ho gaye.\nTotal allowed users: **{len(allowed)}**",
+                "parse_mode": "Markdown",
+            },
+        )
+
+    elif cmd in ["/removeuser", "/removeusers", "/deluser"]:
+        if len(parts) < 2:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "Usage: `/removeuser <id1,id2>` ya `/removeuser <id>`", "parse_mode": "Markdown"})
+            return
+        raw_ids = " ".join(parts[1:]).replace(",", " ").split()
+        target_ids = [i.strip() for i in raw_ids if i.strip().isdigit()]
+        removed = 0
+        for target in target_ids:
+            if _is_owner(target):
+                tg_api("sendMessage", {"chat_id": chat_id, "text": f"❌ Owner ID (`{target}`) ko remove nahi kiya ja sakta.", "parse_mode": "Markdown"})
+                continue
+            supabase.table("allowed_users").delete().eq("user_id", target).execute()
+            removed += 1
+        allowed = _get_allowed_users()
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"🗑️ {removed} user(s) remove kar diye gaye.\nTotal allowed users: **{len(allowed)}**",
+                "parse_mode": "Markdown",
+            },
+        )
+
+    elif cmd == "/users":
+        owner_id = _get_owner_id()
+        allowed = sorted(_get_allowed_users())
+        lines = ["👥 **Allowed Users:**\n"]
+        for u in allowed:
+            tag = " 👑 (Owner)" if u == owner_id else ""
+            lines.append(f"• `{u}`{tag}")
+        tg_api("sendMessage", {"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"})
+
 
 def handle_document(chat_id: str, user_id: str, doc: dict):
     file_name = doc.get("file_name", "script.txt")
@@ -271,7 +389,7 @@ def handle_document(chat_id: str, user_id: str, doc: dict):
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": f"📄 `{file_name}` staged, lekin koi voice saved nahi hai. Pehle `/addvoice <Label> <voice_id>` se voice add karein.",
+                "text": f"📄 `{file_name}` staged, lekin abhi koi voice available nahi hai. Owner se voice add karne ko kahein.",
                 "parse_mode": "Markdown",
             },
         )
@@ -345,16 +463,26 @@ def polling_loop():
                 if "message" in upd:
                     msg = upd["message"]
                     uid = str(msg["from"]["id"])
-                    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
-                        continue
                     cid = str(msg["chat"]["id"])
+
+                    if not _is_authorized(uid):
+                        tg_api(
+                            "sendMessage",
+                            {
+                                "chat_id": cid,
+                                "text": f"🚫 Unauthorized user (`{uid}`). Access ke liye Owner se sampark karein.",
+                                "parse_mode": "Markdown",
+                            },
+                        )
+                        continue
+
                     if "document" in msg:
                         handle_document(cid, uid, msg["document"])
                     elif "text" in msg:
                         handle_text_command(cid, uid, msg["text"])
                 elif "callback_query" in upd:
                     uid = str(upd["callback_query"]["from"]["id"])
-                    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+                    if not _is_authorized(uid):
                         continue
                     handle_callback(upd["callback_query"])
         except Exception as exc:
