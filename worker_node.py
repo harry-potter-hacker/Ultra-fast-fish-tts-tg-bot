@@ -1,250 +1,208 @@
+import base64
 import io
 import os
-import random
-import socket
 import threading
 import time
 import uuid
-from typing import Optional
-from fastapi import FastAPI
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import Flask
+from pydub import AudioSegment
 import requests
-from tts_engine import generate_stitched_audio, get_api_keys
+from supabase import create_client
 
-app = FastAPI(title="Telegram TTS Render Worker")
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"
+SILENCE_PAUSE_MS = 250
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-DEFAULT_CHUNK_WORKERS = int(os.getenv("CHUNK_WORKERS", "6"))
-WORKER_ID = f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}"
-
-WORKER_STARTED = False
-START_LOCK = threading.Lock()
-JOBS_PROCESSED = 0
-
-
-def _supabase_config() -> tuple[str, str]:
-    url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
-    key = (
-        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        or os.getenv("SUPABASE_KEY")
-        or os.getenv("SUPABASE_ANON_KEY")
-        or ""
-    ).strip()
-    return url, key
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+app = Flask(__name__)
 
 
-def _supabase_headers(key: str) -> dict:
-    return {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-    }
+@app.route("/")
+def health():
+    return {"status": "worker_ok", "worker_id": WORKER_ID}, 200
 
 
-def _get_live_chunk_workers() -> int:
-    url, key = _supabase_config()
-    if not url or not key:
-        return DEFAULT_CHUNK_WORKERS
-    try:
-        resp = requests.get(
-            f"{url}/rest/v1/bot_settings",
-            params={"select": "value", "key": "eq.chunk_workers"},
-            headers=_supabase_headers(key),
-            timeout=10,
-        )
-        if resp.status_code == 200 and resp.json():
-            return max(1, min(15, int(resp.json()[0]["value"])))
-    except Exception:
-        pass
-    return DEFAULT_CHUNK_WORKERS
+def get_runtime_config():
+    keys_res = supabase.table("fish_api_keys").select("api_key").execute()
+    api_keys = [r["api_key"] for r in (keys_res.data or []) if r.get("api_key")]
 
-
-def _claim_next_job() -> Optional[dict]:
-    url, key = _supabase_config()
-    if not url or not key:
-        return None
-    try:
-        resp = requests.post(
-            f"{url}/rest/v1/rpc/claim_next_tts_job",
-            headers=_supabase_headers(key),
-            json={"p_worker_id": WORKER_ID},
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            rows = resp.json()
-            if rows and isinstance(rows, list):
-                return rows[0]
-    except Exception:
-        pass
-    return None
-
-
-def _update_job_status(job_id: str, status: str, error_msg: Optional[str] = None):
-    url, key = _supabase_config()
-    if not url or not key:
-        return
-    payload = {"status": status, "updated_at": "now()"}
-    if status == "completed":
-        payload["script_text"] = ""  # DB space free rakhega
-    if error_msg:
-        payload["error_msg"] = error_msg[:500]
-    try:
-        requests.patch(
-            f"{url}/rest/v1/tts_jobs",
-            params={"id": f"eq.{job_id}"},
-            headers=_supabase_headers(key),
-            json=payload,
-            timeout=15,
-        )
-    except Exception:
-        pass
-
-
-def _send_telegram_message(chat_id: str, text: str):
-    if BOT_TOKEN and chat_id:
+    settings_res = (
+        supabase.table("bot_settings")
+        .select("value")
+        .eq("key", "chunk_workers")
+        .execute()
+    )
+    chunk_workers = 6
+    if settings_res.data:
         try:
-            requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={"chat_id": chat_id, "text": text[:4000]},
-                timeout=20,
-            )
-        except Exception:
+            chunk_workers = max(1, min(15, int(settings_res.data[0]["value"])))
+        except ValueError:
             pass
+    return api_keys, chunk_workers
 
 
-def _send_audio_to_target(
-    target_chat_id: str,
-    audio_bytes: bytes,
-    filename: str,
-    title: str,
-    caption: str,
-) -> tuple[bool, Optional[str]]:
-    if not BOT_TOKEN or not target_chat_id:
-        return False, "BOT_TOKEN or chat_id missing."
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendAudio",
-            data={"chat_id": target_chat_id, "title": title[:64], "caption": caption[:1024]},
-            files={"audio": (filename, audio_bytes, "audio/mpeg")},
-            timeout=180,
-        )
-        if resp.status_code == 200 and resp.json().get("ok"):
-            return True, None
-        return False, f"sendAudio failed ({resp.status_code}): {resp.text[:200]}"
-    except Exception as exc:
-        return False, f"Upload error: {exc}"
+def synthesize_single_chunk(text: str, voice_id: str, api_keys: list[str], start_idx: int) -> bytes:
+    if not api_keys:
+        raise RuntimeError("Supabase me koi Fish Audio API key nahi mili.")
+
+    total_keys = len(api_keys)
+    last_err = None
+
+    for attempt in range(total_keys):
+        key = api_keys[(start_idx + attempt) % total_keys]
+        try:
+            resp = requests.post(
+                "https://api.fish.audio/v1/tts",
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "text": text,
+                    "reference_id": voice_id,
+                    "format": "mp3",
+                    "mp3_bitrate": 128,
+                    "latency": "balanced",
+                },
+                timeout=45,
+            )
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+            last_err = f"HTTP {resp.status_code}: {resp.text[:120]}"
+        except Exception as exc:
+            last_err = str(exc)
+
+    raise RuntimeError(f"Saari API keys fail ho gayin: {last_err}")
 
 
-def _send_txt_to_target(
-    target_chat_id: str,
-    script_text: str,
-    source_filename: str,
-    caption: str,
-) -> tuple[bool, Optional[str]]:
-    if not BOT_TOKEN or not target_chat_id:
-        return False, "BOT_TOKEN or chat_id missing."
-    clean_name = os.path.basename((source_filename or "script.txt").strip())
-    if not clean_name.lower().endswith(".txt"):
-        clean_name = f"{os.path.splitext(clean_name)[0]}.txt"
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-            data={"chat_id": target_chat_id, "caption": caption[:1024]},
-            files={"document": (clean_name, io.BytesIO(script_text.encode("utf-8")), "text/plain")},
+def stitch_and_send_job(job_id: str):
+    job_res = supabase.table("tts_jobs").select("*").eq("id", job_id).single().execute()
+    job = job_res.data
+    if not job:
+        return
+
+    chunks_res = (
+        supabase.table("tts_chunks")
+        .select("chunk_index, audio_b64")
+        .eq("job_id", job_id)
+        .order("chunk_index", desc=False)
+        .execute()
+    )
+    rows = chunks_res.data or []
+    if not rows:
+        return
+
+    combined = AudioSegment.empty()
+    silence = AudioSegment.silent(duration=SILENCE_PAUSE_MS)
+
+    for idx, row in enumerate(rows):
+        mp3_bytes = base64.b64decode(row["audio_b64"])
+        seg = AudioSegment.from_file(io.BytesIO(mp3_bytes), format="mp3")
+        combined += seg
+        if idx < len(rows) - 1:
+            combined += silence
+
+    out_buf = io.BytesIO()
+    combined.export(out_buf, format="mp3", bitrate="128k")
+    out_buf.seek(0)
+    final_mp3 = out_buf.read()
+
+    output_filename = job["output_filename"]
+    source_filename = job["source_filename"]
+    voice_label = job["voice_label"]
+    chat_id = job["notify_chat_id"]
+    caption = f"✅ {output_filename} ({voice_label})"
+
+    tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio"
+    requests.post(
+        tg_url,
+        data={"chat_id": chat_id, "caption": caption},
+        files={"audio": (output_filename, final_mp3, "audio/mpeg")},
+        timeout=60,
+    )
+
+    if TELEGRAM_CHANNEL_ID:
+        requests.post(
+            tg_url,
+            data={"chat_id": TELEGRAM_CHANNEL_ID, "caption": caption},
+            files={"audio": (output_filename, final_mp3, "audio/mpeg")},
             timeout=60,
         )
-        if resp.status_code == 200 and resp.json().get("ok"):
-            return True, None
-        return False, f"sendDocument failed: {resp.text[:200]}"
-    except Exception as exc:
-        return False, f"TXT error: {exc}"
+        doc_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+        requests.post(
+            doc_url,
+            data={"chat_id": TELEGRAM_CHANNEL_ID},
+            files={
+                "document": (
+                    source_filename,
+                    job["script_text"].encode("utf-8"),
+                    "text/plain",
+                )
+            },
+            timeout=60,
+        )
+
+    supabase.table("tts_chunks").delete().eq("job_id", job_id).execute()
+    supabase.table("tts_jobs").delete().eq("id", job_id).execute()
 
 
-def _worker_loop():
-    global JOBS_PROCESSED
+def worker_loop():
     while True:
-        job = _claim_next_job()
-        if not job:
-            time.sleep(random.uniform(3.0, 5.5))
-            continue
-
-        job_id = job["id"]
-        order_num = job["order_num"]
-        source_name = job["source_filename"]
-        out_name = job["output_filename"]
-        voice_label = job["voice_label"]
-        voice_id = job["voice_id"]
-        script_text = job["script_text"]
-        notify_chat_id = job["notify_chat_id"]
-
         try:
-            threads_now = _get_live_chunk_workers()
-            audio_io = generate_stitched_audio(
-                script_text=script_text,
-                voice_id=voice_id,
-                max_workers=threads_now,
-            )
-            audio_bytes = audio_io.getvalue()
-            base_title = os.path.splitext(out_name)[0]
+            api_keys, chunk_workers = get_runtime_config()
+            if not api_keys:
+                time.sleep(3)
+                continue
 
-            caption = (
-                f"Episode #{order_num}: {source_name}\n"
-                f"Voice: {voice_label}\n"
-                f"File: {out_name}"
-            )
-            txt_caption = f"Script #{order_num}: {source_name}\nVoice: {voice_label}"
+            claim_res = supabase.rpc(
+                "claim_next_tts_chunks",
+                {
+                    "p_worker_id": WORKER_ID,
+                    "p_limit": chunk_workers,
+                },
+            ).execute()
 
-            bot_ok, bot_err = _send_audio_to_target(
-                notify_chat_id, audio_bytes, out_name, base_title, caption
-            )
+            chunks = claim_res.data or []
+            if not chunks:
+                time.sleep(1.0)
+                continue
 
-            channel_note = ""
-            if CHANNEL_ID:
-                ch_ok, ch_err = _send_audio_to_target(
-                    CHANNEL_ID, audio_bytes, out_name, base_title, caption
+            def process_one(c):
+                audio_bytes = synthesize_single_chunk(
+                    text=c["chunk_text"],
+                    voice_id=c["voice_id"],
+                    api_keys=api_keys,
+                    start_idx=c["chunk_index"],
                 )
-                txt_ok, txt_err = _send_txt_to_target(
-                    CHANNEL_ID, script_text, source_name, txt_caption
-                )
-                channel_note = (
-                    f" | Channel audio: {'ok' if ch_ok else ch_err}"
-                    f" | Channel .txt: {'ok' if txt_ok else txt_err}"
-                )
+                audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+                done_res = supabase.rpc(
+                    "complete_tts_chunk",
+                    {"p_chunk_id": c["id"], "p_audio_b64": audio_b64},
+                ).execute()
+                return done_res.data or []
 
-            if not bot_ok:
-                _send_telegram_message(
-                    notify_chat_id,
-                    f"Completed #{order_num} ({out_name}), par audio send error: {bot_err}{channel_note}",
-                )
-            elif channel_note:
-                _send_telegram_message(
-                    notify_chat_id,
-                    f"Completed #{order_num} ({out_name}){channel_note}",
-                )
+            completed_job_ids = set()
+            with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                futures = [pool.submit(process_one, c) for c in chunks]
+                for fut in as_completed(futures):
+                    res_rows = fut.result()
+                    for r in res_rows:
+                        if r.get("is_job_complete"):
+                            completed_job_ids.add(r["job_id"])
 
-            _update_job_status(job_id, "completed")
-            JOBS_PROCESSED += 1
+            for jid in completed_job_ids:
+                stitch_and_send_job(jid)
 
         except Exception as exc:
-            _update_job_status(job_id, "failed", str(exc))
-            _send_telegram_message(notify_chat_id, f"Failed #{order_num} ({source_name}): {exc}")
+            print(f"[{WORKER_ID}] Error: {exc}", flush=True)
+            time.sleep(2.0)
 
 
-@app.on_event("startup")
-def on_startup():
-    global WORKER_STARTED
-    with START_LOCK:
-        if not WORKER_STARTED:
-            threading.Thread(target=_worker_loop, daemon=True).start()
-            WORKER_STARTED = True
-
-
-@app.get("/")
-def health():
-    return {
-        "status": "worker_ok",
-        "worker_id": WORKER_ID,
-        "jobs_processed": JOBS_PROCESSED,
-        "live_chunk_workers": _get_live_chunk_workers(),
-        "active_keys": len(get_api_keys()),
-    }
+if __name__ == "__main__":
+    threading.Thread(target=worker_loop, daemon=True).start()
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)
