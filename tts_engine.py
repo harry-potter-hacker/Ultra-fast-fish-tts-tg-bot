@@ -328,6 +328,25 @@ def _synthesize_chunk_with_retry(
     raise RuntimeError(f"All API keys failed for chunk. Last error: {last_error}")
 
 
+def synthesize_single_chunk(
+    chunk_text: str,
+    voice_id: str,
+    start_key_index: int = 0,
+    api_keys: Optional[List[str]] = None,
+) -> bytes:
+    """Synthesize one chunk using runtime/Supabase keys for distributed workers."""
+    keys = api_keys if api_keys is not None else get_api_keys()
+    audio_bytes, _ = _synthesize_chunk_with_retry(
+        chunk_text=chunk_text,
+        voice_id=voice_id.strip(),
+        api_keys=keys,
+        start_key_index=start_key_index,
+        max_rounds=3,
+        timeout_sec=45,
+    )
+    return audio_bytes
+
+
 def stitch_mp3_chunks(mp3_chunks: List[bytes], pause_ms: int = SILENCE_PAUSE_MS) -> io.BytesIO:
     """Stitch MP3 chunks in exact order with silence pauses using pydub/ffmpeg."""
     if not mp3_chunks:
@@ -378,10 +397,9 @@ def generate_stitched_audio(
     num_keys = len(api_keys)
     workers = max(1, min(max_workers, len(chunks), num_keys))
     mp3_parts: List[bytes] = [b""] * len(chunks)
-    worker_offset = random.randint(0, num_keys - 1)
 
     if workers == 1:
-        key_idx = worker_offset
+        key_idx = 0
         for idx, chunk in enumerate(chunks):
             mp3_bytes, key_idx = _synthesize_chunk_with_retry(
                 chunk_text=chunk,
@@ -395,7 +413,7 @@ def generate_stitched_audio(
     else:
         def _run_chunk(item):
             idx, chunk_text = item
-            start_idx = (idx + worker_offset) % num_keys
+            start_idx = idx % num_keys
             audio_bytes, _ = _synthesize_chunk_with_retry(
                 chunk_text=chunk_text,
                 voice_id=voice_id.strip(),
