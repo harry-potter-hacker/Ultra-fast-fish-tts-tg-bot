@@ -1,5 +1,7 @@
-fastapi
-uvicorn[standard]
-python-dotenv
-pydub
+flask
+gunicorn
 requests
+supabase
+pydub
+audioop-lts
+
