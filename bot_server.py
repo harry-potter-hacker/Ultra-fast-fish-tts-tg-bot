@@ -27,8 +27,11 @@ def _is_owner(uid: str) -> bool:
 
 
 def _get_allowed_users() -> set[str]:
-    res = supabase.table("allowed_users").select("user_id").execute()
-    db_users = {str(r["user_id"]).strip() for r in (res.data or []) if r.get("user_id")}
+    try:
+        res = supabase.table("allowed_users").select("user_id").execute()
+        db_users = {str(r["user_id"]).strip() for r in (res.data or []) if r.get("user_id")}
+    except Exception:
+        db_users = set()
     env_users = {
         u.strip()
         for u in os.getenv("ALLOWED_USER_IDS", "").split(",")
@@ -56,8 +59,15 @@ def tg_api(method: str, payload: dict):
 
 
 def get_voices() -> list[dict]:
-    res = supabase.table("tts_voices").select("id, label, voice_id").order("label").execute()
-    return res.data or []
+    res = supabase.table("tts_voices").select("*").execute()
+    rows = res.data or []
+    voices = []
+    for r in rows:
+        label = r.get("label") or r.get("name") or r.get("voice_name")
+        vid = r.get("voice_id") or r.get("reference_id")
+        if label and vid:
+            voices.append({"label": label, "voice_id": vid})
+    return sorted(voices, key=lambda x: x["label"].lower())
 
 
 def make_output_filename(source_filename: str, voice_label: str) -> str:
@@ -136,12 +146,11 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
     cmd = parts[0].lower()
     is_owner = _is_owner(user_id)
 
-    # 1. Public / Allowed User Commands (Voice generation & basic queue check only)
     if cmd in ["/start", "/help"]:
         msg_text = (
             "🚀 **Ultra-Fast Distributed TTS Bot Active**\n\n"
             "**User Commands:**\n"
-            "• `.txt` script files bhejein aur voice select karein\n"
+            "• Koi bhi `.txt` script file bhejein (bina `.txt` extension ke bhi chalegi)\n"
             "• `/voices` — available voices dekhein\n"
             "• `/status` — active queue progress dekhein\n"
             "• `/clear` — apni staged files clear karein"
@@ -192,7 +201,6 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
         tg_api("sendMessage", {"chat_id": chat_id, "text": "🗑️ Aapki pending staged files clear kar di gayi hain."})
         return
 
-    # 2. Strict Owner-Only Commands
     owner_only_cmds = {
         "/workers",
         "/clearall",
@@ -215,7 +223,7 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "🚫 Permission Denied: Ye command sirf Owner ke liye hai. Aap sirf `.txt` file bhej kar voice bana sakte hain.",
+                "text": "🚫 Permission Denied: Ye command sirf Owner ke liye hai. Aap sirf script file bhej kar voice bana sakte hain.",
                 "parse_mode": "Markdown",
             },
         )
@@ -363,47 +371,62 @@ def handle_text_command(chat_id: str, user_id: str, text: str):
 
 
 def handle_document(chat_id: str, user_id: str, doc: dict):
-    file_name = doc.get("file_name", "script.txt")
-    if not file_name.lower().endswith(".txt"):
-        tg_api("sendMessage", {"chat_id": chat_id, "text": "⚠️ Sirf `.txt` files bhejein."})
-        return
+    try:
+        file_name = doc.get("file_name") or "script.txt"
+        lower_name = file_name.lower()
 
-    file_id = doc["file_id"]
-    file_info = tg_api("getFile", {"file_id": file_id})
-    file_path = file_info["result"]["file_path"]
-    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-    script_text = requests.get(dl_url, timeout=30).content.decode("utf-8", errors="ignore").strip()
+        # Block obvious binary media files, allow .txt or extensionless text documents
+        blocked_exts = (".mp3", ".mp4", ".wav", ".ogg", ".jpg", ".jpeg", ".png", ".pdf", ".zip", ".exe", ".apk")
+        if lower_name.endswith(blocked_exts):
+            tg_api("sendMessage", {"chat_id": chat_id, "text": f"⚠️ `{file_name}` text script nahi hai."})
+            return
 
-    if not script_text:
-        tg_api("sendMessage", {"chat_id": chat_id, "text": f"⚠️ `{file_name}` khaali hai."})
-        return
+        if not lower_name.endswith(".txt"):
+            file_name = f"{file_name}.txt"
 
-    PENDING_UPLOADS.setdefault(user_id, []).append(
-        {"source_filename": file_name, "script_text": script_text}
-    )
-    count = len(PENDING_UPLOADS[user_id])
-    kb = build_voice_keyboard(prefix="queue_all")
+        file_id = doc["file_id"]
+        file_info = tg_api("getFile", {"file_id": file_id})
+        if not file_info.get("ok"):
+            tg_api("sendMessage", {"chat_id": chat_id, "text": f"❌ Telegram file download error: `{file_info}`"})
+            return
 
-    if not kb["inline_keyboard"]:
+        file_path = file_info["result"]["file_path"]
+        dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+        raw_bytes = requests.get(dl_url, timeout=30).content
+        script_text = raw_bytes.decode("utf-8", errors="ignore").strip()
+
+        if not script_text:
+            tg_api("sendMessage", {"chat_id": chat_id, "text": f"⚠️ `{file_name}` khaali hai."})
+            return
+
+        PENDING_UPLOADS.setdefault(user_id, []).append(
+            {"source_filename": file_name, "script_text": script_text}
+        )
+        count = len(PENDING_UPLOADS[user_id])
+        kb = build_voice_keyboard(prefix="queue_all")
+
+        if not kb["inline_keyboard"]:
+            tg_api(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": f"📄 `{file_name}` staged, lekin abhi koi voice available nahi hai. Pehle `/addvoice <Label> <voice_id>` se voice add karein.",
+                    "parse_mode": "Markdown",
+                },
+            )
+            return
+
         tg_api(
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": f"📄 `{file_name}` staged, lekin abhi koi voice available nahi hai. Owner se voice add karne ko kahein.",
+                "text": f"📄 `{file_name}` staged (**{count}** file(s) ready).\nSabhi ko ek saath queue karne ke liye voice chunein:",
                 "parse_mode": "Markdown",
+                "reply_markup": kb,
             },
         )
-        return
-
-    tg_api(
-        "sendMessage",
-        {
-            "chat_id": chat_id,
-            "text": f"📄 `{file_name}` staged (**{count}** file(s) ready).\nSabhi ko ek saath queue karne ke liye voice chunein:",
-            "parse_mode": "Markdown",
-            "reply_markup": kb,
-        },
-    )
+    except Exception as exc:
+        tg_api("sendMessage", {"chat_id": chat_id, "text": f"❌ Document Error: `{exc}`", "parse_mode": "Markdown"})
 
 
 def handle_callback(callback_query: dict):
