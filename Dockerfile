@@ -12,4 +12,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY tts_engine.py bot_server.py worker_node.py ./
 
-CMD ["sh", "-c", "uvicorn bot_server:app --host 0.0.0.0 --port ${PORT:-10000}"]
+CMD ["sh", "-c", "if [ \"$APP_ROLE\" = \"master\" ]; then uvicorn bot_server:app --host 0.0.0.0 --port ${PORT:-10000}; else uvicorn worker_node:app --host 0.0.0.0 --port ${PORT:-10000}; fi"]
