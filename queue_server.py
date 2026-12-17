@@ -13,8 +13,17 @@ from tts_engine import stitch_mp3_chunks
 app = FastAPI(title="Dedicated TTS RAM Queue & Stitch Hub")
 
 QUEUE_SECRET = (os.getenv("QUEUE_SECRET") or "").strip()
+CONFIG_SECRET = (os.getenv("CONFIG_SECRET") or "").strip()
+MASTER_URL = (os.getenv("MASTER_URL") or "").strip().rstrip("/")
+QUEUE_PUBLIC_URL = (
+    os.getenv("QUEUE_PUBLIC_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or ""
+).strip().rstrip("/")
+
 STATE_FILE = "queue_state.json"
 STATE_LOCK = threading.Lock()
+_HEARTBEAT_STARTED = False
 
 # In-memory active processing stores (cleared immediately after delivery)
 JOBS: Dict[str, dict] = {}
@@ -164,6 +173,34 @@ class ClaimRequest(BaseModel):
     worker_id: str
     limit: int = 4
     concurrency: int = 4
+
+
+def _register_with_master_loop():
+    if not MASTER_URL or not QUEUE_PUBLIC_URL:
+        print("[QueueHub] MASTER_URL or RENDER_EXTERNAL_URL missing; skipping self-registration.", flush=True)
+        return
+    while True:
+        try:
+            requests.post(
+                f"{MASTER_URL}/register_queue",
+                headers={"X-Config-Secret": CONFIG_SECRET},
+                json={
+                    "queue_url": QUEUE_PUBLIC_URL,
+                    "queue_secret": QUEUE_SECRET,
+                },
+                timeout=8,
+            )
+        except Exception as exc:
+            print(f"[QueueHub] Master heartbeat failed: {exc}", flush=True)
+        time.sleep(30)
+
+
+@app.on_event("startup")
+def on_startup():
+    global _HEARTBEAT_STARTED
+    if not _HEARTBEAT_STARTED:
+        threading.Thread(target=_register_with_master_loop, daemon=True).start()
+        _HEARTBEAT_STARTED = True
 
 
 @app.get("/")
