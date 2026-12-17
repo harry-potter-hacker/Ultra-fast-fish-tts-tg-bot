@@ -3,10 +3,8 @@ import os
 import random
 import re
 import tempfile
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Iterable, List, Optional
+from typing import List, Optional
 from dotenv import load_dotenv
 from pydub import AudioSegment
 import requests
@@ -18,190 +16,6 @@ FISH_MODEL = "s3-pro-free"
 DEFAULT_MAX_CHARS = 480
 SILENCE_PAUSE_MS = 250
 TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
-
-_RUNTIME_KEYS: List[str] = []
-_RUNTIME_KEYS_LOCK = threading.Lock()
-_LAST_KEYS_FETCH = 0.0
-_KEYS_CACHE_TTL = 30.0
-
-
-def _supabase_config() -> tuple[str, str]:
-    url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
-    key = (
-        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        or os.getenv("SUPABASE_KEY")
-        or os.getenv("SUPABASE_ANON_KEY")
-        or ""
-    ).strip()
-    return url, key
-
-
-def _supabase_headers(key: str) -> dict:
-    return {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates",
-    }
-
-
-def _fetch_supabase_keys() -> Optional[List[str]]:
-    url, key = _supabase_config()
-    if not url or not key:
-        return None
-    try:
-        resp = requests.get(
-            f"{url}/rest/v1/fish_api_keys",
-            params={"select": "api_key", "order": "created_at.asc"},
-            headers=_supabase_headers(key),
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            rows = resp.json()
-            keys: List[str] = []
-            for row in rows:
-                k = str(row.get("api_key", "")).strip()
-                if k and k not in keys:
-                    keys.append(k)
-            return keys
-    except Exception:
-        pass
-    return None
-
-
-def _upsert_supabase_keys(api_keys: List[str], added_by: str = "") -> bool:
-    url, key = _supabase_config()
-    if not url or not key or not api_keys:
-        return False
-    payload = [{"api_key": k, "added_by": added_by} for k in api_keys]
-    try:
-        resp = requests.post(
-            f"{url}/rest/v1/fish_api_keys",
-            params={"on_conflict": "api_key"},
-            headers=_supabase_headers(key),
-            json=payload,
-            timeout=15,
-        )
-        return resp.status_code in (200, 201, 204)
-    except Exception:
-        return False
-
-
-def _replace_supabase_keys(api_keys: List[str], added_by: str = "") -> bool:
-    url, key = _supabase_config()
-    if not url or not key:
-        return False
-    try:
-        requests.delete(
-            f"{url}/rest/v1/fish_api_keys",
-            params={"api_key": "neq."},
-            headers=_supabase_headers(key),
-            timeout=15,
-        )
-        if api_keys:
-            return _upsert_supabase_keys(api_keys, added_by=added_by)
-        return True
-    except Exception:
-        return False
-
-
-def _parse_keys_raw(raw_items: Iterable[str]) -> List[str]:
-    parsed: List[str] = []
-    for item in raw_items:
-        if not item:
-            continue
-        for part in re.split(r"[,\n;]+", str(item)):
-            cleaned = part.strip()
-            if cleaned and cleaned not in parsed:
-                parsed.append(cleaned)
-    return parsed
-
-
-def _env_api_keys() -> List[str]:
-    keys: List[str] = []
-    multi_key_env = os.getenv("FISH_API_KEYS", "")
-    if multi_key_env:
-        for k in _parse_keys_raw([multi_key_env]):
-            if k not in keys:
-                keys.append(k)
-
-    single_key_env = (os.getenv("FISH_API_KEY") or "").strip()
-    if single_key_env and single_key_env not in keys:
-        keys.append(single_key_env)
-
-    for env_name, env_val in sorted(os.environ.items()):
-        if re.fullmatch(r"FISH_API_KEY_\d+", env_name):
-            cleaned = (env_val or "").strip()
-            if cleaned and cleaned not in keys:
-                keys.append(cleaned)
-
-    return keys
-
-
-def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> List[str]:
-    """Add, replace, or clear Fish Audio API keys at runtime and sync to Supabase."""
-    global _LAST_KEYS_FETCH
-    incoming = (
-        _parse_keys_raw(keys_input)
-        if isinstance(keys_input, (list, tuple, set))
-        else _parse_keys_raw([keys_input or ""])
-    )
-    mode_clean = (mode or "add").strip().lower()
-
-    with _RUNTIME_KEYS_LOCK:
-        existing_sb = _fetch_supabase_keys()
-        base = list(_RUNTIME_KEYS)
-        if existing_sb:
-            for k in existing_sb:
-                if k not in base:
-                    base.append(k)
-        if not base:
-            base = _env_api_keys()
-
-        if mode_clean == "replace":
-            updated = list(incoming)
-            _replace_supabase_keys(updated, added_by=added_by)
-        elif mode_clean == "clear":
-            updated = []
-            _replace_supabase_keys([], added_by=added_by)
-        else:
-            updated = list(base)
-            for k in incoming:
-                if k not in updated:
-                    updated.append(k)
-            _upsert_supabase_keys(incoming, added_by=added_by)
-
-        _RUNTIME_KEYS.clear()
-        _RUNTIME_KEYS.extend(updated)
-        _LAST_KEYS_FETCH = time.time()
-        return list(_RUNTIME_KEYS)
-
-
-def get_api_keys() -> List[str]:
-    """Return merged keys with a 30s memory cache to eliminate Supabase overhead."""
-    global _LAST_KEYS_FETCH
-    now = time.time()
-
-    with _RUNTIME_KEYS_LOCK:
-        if _RUNTIME_KEYS and (now - _LAST_KEYS_FETCH) < _KEYS_CACHE_TTL:
-            merged = list(_env_api_keys())
-            for k in _RUNTIME_KEYS:
-                if k not in merged:
-                    merged.append(k)
-            return merged
-
-    sb_keys = _fetch_supabase_keys()
-    with _RUNTIME_KEYS_LOCK:
-        if sb_keys is not None:
-            _RUNTIME_KEYS.clear()
-            _RUNTIME_KEYS.extend(sb_keys)
-            _LAST_KEYS_FETCH = time.time()
-
-        merged = list(_env_api_keys())
-        for k in _RUNTIME_KEYS:
-            if k not in merged:
-                merged.append(k)
-        return merged
 
 
 def mask_key(key: str) -> str:
@@ -344,12 +158,13 @@ def synthesize_single_chunk(
     start_key_index: int = 0,
     api_keys: Optional[List[str]] = None,
 ) -> bytes:
-    """Synthesize one chunk using cached keys for distributed workers."""
-    keys = api_keys if api_keys is not None else get_api_keys()
+    """Synthesize one chunk using the API keys supplied by the Queue VPS."""
+    if not api_keys:
+        raise RuntimeError("No API keys passed to synthesize_single_chunk.")
     audio_bytes, _ = _synthesize_chunk_with_retry(
         chunk_text=chunk_text,
         voice_id=voice_id.strip(),
-        api_keys=keys,
+        api_keys=api_keys,
         start_key_index=start_key_index,
         max_rounds=2,
         timeout_sec=18,
@@ -383,61 +198,3 @@ def stitch_mp3_chunks(mp3_chunks: List[bytes], pause_ms: int = SILENCE_PAUSE_MS)
     combined.export(output_io, format="mp3", bitrate="128k")
     output_io.seek(0)
     return output_io
-
-
-def generate_stitched_audio(
-    script_text: str,
-    voice_id: str,
-    max_chars: int = DEFAULT_MAX_CHARS,
-    pause_ms: int = SILENCE_PAUSE_MS,
-    max_workers: int = 8,
-) -> io.BytesIO:
-    """Full pipeline: chunk text -> concurrent chunk synthesis -> stitch MP3."""
-    if not voice_id or not voice_id.strip():
-        raise ValueError("A valid voice_id is required.")
-
-    api_keys = get_api_keys()
-    if not api_keys:
-        raise RuntimeError("No Fish Audio API keys configured.")
-
-    chunks = split_text_into_chunks(script_text, max_chars=max_chars)
-    if not chunks:
-        raise ValueError("Script text is empty after cleaning.")
-
-    num_keys = len(api_keys)
-    workers = max(1, min(max_workers, len(chunks), num_keys))
-    mp3_parts: List[bytes] = [b""] * len(chunks)
-
-    if workers == 1:
-        key_idx = 0
-        for idx, chunk in enumerate(chunks):
-            mp3_bytes, key_idx = _synthesize_chunk_with_retry(
-                chunk_text=chunk,
-                voice_id=voice_id.strip(),
-                api_keys=api_keys,
-                start_key_index=key_idx,
-                max_rounds=2,
-                timeout_sec=18,
-            )
-            mp3_parts[idx] = mp3_bytes
-    else:
-        def _run_chunk(item):
-            idx, chunk_text = item
-            start_idx = idx % num_keys
-            audio_bytes, _ = _synthesize_chunk_with_retry(
-                chunk_text=chunk_text,
-                voice_id=voice_id.strip(),
-                api_keys=api_keys,
-                start_key_index=start_idx,
-                max_rounds=2,
-                timeout_sec=18,
-            )
-            return idx, audio_bytes
-
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(_run_chunk, item) for item in enumerate(chunks)]
-            for fut in as_completed(futures):
-                idx, audio_bytes = fut.result()
-                mp3_parts[idx] = audio_bytes
-
-    return stitch_mp3_chunks(mp3_parts, pause_ms=pause_ms)
