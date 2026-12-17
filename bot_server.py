@@ -86,6 +86,7 @@ def _sync_settings_to_all_queues():
 
 
 def _pull_settings_from_queues():
+    global CURRENT_MAX_WORKERS
     for q_url in QUEUE_URLS:
         try:
             resp = requests.get(f"{q_url}/settings", headers=_q_headers(), timeout=8)
@@ -97,7 +98,6 @@ def _pull_settings_from_queues():
                     if data.get("allowed_users"):
                         RUNTIME_ALLOWED_USERS.update(data["allowed_users"])
                     if data.get("chunk_workers"):
-                        global CURRENT_MAX_WORKERS
                         CURRENT_MAX_WORKERS = max(MIN_WORKERS, min(MAX_WORKERS, int(data["chunk_workers"])))
                 if RUNTIME_API_KEYS:
                     break
@@ -323,6 +323,7 @@ def _enqueue_to_queue_vps(text: str, filename: str, voice_key: str, notify_chat_
 
 
 def _handle_telegram_update(update: dict):
+    global CURRENT_MAX_WORKERS
     _cleanup_pending_uploads()
 
     callback = update.get("callback_query")
@@ -484,7 +485,6 @@ def _handle_telegram_update(update: dict):
             return
         clamped = max(MIN_WORKERS, min(MAX_WORKERS, int(parts[1].strip())))
         with STATE_LOCK:
-            global CURRENT_MAX_WORKERS
             CURRENT_MAX_WORKERS = clamped
         _sync_settings_to_all_queues()
         _send_telegram_message(chat_id, f"Per-VPS thread concurrency updated to {clamped} across all queues.")
