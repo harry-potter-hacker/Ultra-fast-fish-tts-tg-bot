@@ -1,48 +1,42 @@
-import io
 import os
 import re
 import threading
 import time
 import uuid
 from typing import Dict, List, Optional, Set
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 import requests
-from tts_engine import get_api_keys, mask_key, set_runtime_api_keys, split_text_into_chunks
+from tts_engine import mask_key, split_text_into_chunks
 
-app = FastAPI(title="Telegram TTS Distributed Master Bot")
+app = FastAPI(title="Telegram TTS Multi-Queue Master Bot")
 
 VOICES = {
-    "tiger": {
-        "label": "Tiger",
-        "id": os.getenv("TIGER_VOICE_ID", "1810198292874f7692000ddd3c27b9c5").strip(),
-    },
-    "super_yoddha": {
-        "label": "Super Yoddha",
-        "id": os.getenv("SUPER_YODDHA_VOICE_ID", "cc206a530ca14a33a185af9e44332853").strip(),
-    },
-    "tiger_2": {
-        "label": "Tiger 2",
-        "id": os.getenv("TIGER_2_VOICE_ID", "66103274ee4f4a03820dd86b1d536be1").strip(),
-    },
-    "pankaj_jeena": {
-        "label": "Pankaj Jeena",
-        "id": os.getenv("PANKAJ_JEENA_VOICE_ID", "c84ee5f12da745588e25f37db58c4d14").strip(),
-    },
-    "arpit": {
-        "label": "Arpit",
-        "id": os.getenv("ARPIT_VOICE_ID", "66103274ee4f4a03820dd86b1d536be1").strip(),
-    },
+    "tiger": {"label": "Tiger", "id": os.getenv("TIGER_VOICE_ID", "1810198292874f7692000ddd3c27b9c5").strip()},
+    "super_yoddha": {"label": "Super Yoddha", "id": os.getenv("SUPER_YODDHA_VOICE_ID", "cc206a530ca14a33a185af9e44332853").strip()},
+    "tiger_2": {"label": "Tiger 2", "id": os.getenv("TIGER_2_VOICE_ID", "66103274ee4f4a03820dd86b1d536be1").strip()},
+    "pankaj_jeena": {"label": "Pankaj Jeena", "id": os.getenv("PANKAJ_JEENA_VOICE_ID", "c84ee5f12da745588e25f37db58c4d14").strip()},
+    "arpit": {"label": "Arpit", "id": os.getenv("ARPIT_VOICE_ID", "66103274ee4f4a03820dd86b1d536be1").strip()},
 }
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+CONFIG_SECRET = (os.getenv("CONFIG_SECRET") or "").strip()
+QUEUE_SECRET = (os.getenv("QUEUE_SECRET") or "").strip()
+
+QUEUE_URLS = [
+    u.strip().rstrip("/")
+    for u in (os.getenv("QUEUE_URLS") or os.getenv("QUEUE_URL") or "").split(",")
+    if u.strip()
+]
 
 MIN_WORKERS = 1
 MAX_WORKERS = 15
-DEFAULT_WORKERS = int(os.getenv("DEFAULT_MAX_WORKERS", "6"))
+DEFAULT_WORKERS = int(os.getenv("DEFAULT_MAX_WORKERS", "4"))
 
+STATE_LOCK = threading.Lock()
 CURRENT_MAX_WORKERS = max(MIN_WORKERS, min(MAX_WORKERS, DEFAULT_WORKERS))
-WORKERS_LOCK = threading.Lock()
+RUNTIME_API_KEYS: List[str] = []
+RUNTIME_ALLOWED_USERS: Set[str] = set()
 
 USER_VOICE_PREFS: Dict[str, str] = {}
 PREFS_LOCK = threading.Lock()
@@ -50,9 +44,6 @@ PREFS_LOCK = threading.Lock()
 PENDING_UPLOADS: Dict[str, dict] = {}
 PENDING_LOCK = threading.Lock()
 PENDING_TTL_SECONDS = 1800
-
-_RUNTIME_ALLOWED_USERS: Set[str] = set()
-_ALLOWED_USERS_LOCK = threading.Lock()
 
 STARTED_LOCK = threading.Lock()
 BOT_POLLER_STARTED = False
@@ -62,81 +53,56 @@ def _get_owner_id() -> str:
     return (os.getenv("OWNER_ID") or "").strip()
 
 
-def _supabase_config() -> tuple[str, str]:
-    url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
-    key = (
-        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        or os.getenv("SUPABASE_KEY")
-        or os.getenv("SUPABASE_ANON_KEY")
-        or ""
-    ).strip()
-    return url, key
+def _q_headers() -> dict:
+    return {"X-Queue-Secret": QUEUE_SECRET, "Content-Type": "application/json"}
 
 
-def _supabase_headers(key: str, prefer: str = "resolution=merge-duplicates") -> dict:
-    return {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Prefer": prefer,
-    }
+def _active_primary_queue() -> str:
+    """Always use the first healthy Queue VPS so all workers focus on Ep 1 together."""
+    if not QUEUE_URLS:
+        raise RuntimeError("No QUEUE_URLS configured on Master Bot.")
+    for q_url in QUEUE_URLS:
+        try:
+            resp = requests.get(f"{q_url}/", timeout=3)
+            if resp.status_code == 200:
+                return q_url
+        except Exception:
+            continue
+    return QUEUE_URLS[0]
 
 
-def _fetch_supabase_users() -> Optional[Set[str]]:
-    url, key = _supabase_config()
-    if not url or not key:
-        return None
-    try:
-        resp = requests.get(
-            f"{url}/rest/v1/allowed_users",
-            params={"select": "user_id"},
-            headers=_supabase_headers(key),
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            rows = resp.json()
-            return {
-                str(row.get("user_id", "")).strip()
-                for row in rows
-                if str(row.get("user_id", "")).strip()
-            }
-    except Exception:
-        pass
-    return None
+def _sync_settings_to_all_queues():
+    with STATE_LOCK:
+        payload = {
+            "api_keys": list(RUNTIME_API_KEYS),
+            "allowed_users": sorted(RUNTIME_ALLOWED_USERS),
+            "chunk_workers": CURRENT_MAX_WORKERS,
+        }
+    for q_url in QUEUE_URLS:
+        try:
+            requests.post(f"{q_url}/settings", headers=_q_headers(), json=payload, timeout=8)
+        except Exception as exc:
+            print(f"[Master] Failed syncing settings to {q_url}: {exc}", flush=True)
 
 
-def _upsert_supabase_users(user_ids: List[str], added_by: str) -> bool:
-    url, key = _supabase_config()
-    if not url or not key or not user_ids:
-        return False
-    payload = [{"user_id": uid, "added_by": added_by} for uid in user_ids]
-    try:
-        resp = requests.post(
-            f"{url}/rest/v1/allowed_users",
-            params={"on_conflict": "user_id"},
-            headers=_supabase_headers(key),
-            json=payload,
-            timeout=15,
-        )
-        return resp.status_code in (200, 201, 204)
-    except Exception:
-        return False
-
-
-def _delete_supabase_user(user_id: str) -> bool:
-    url, key = _supabase_config()
-    if not url or not key or not user_id:
-        return False
-    try:
-        resp = requests.delete(
-            f"{url}/rest/v1/allowed_users",
-            params={"user_id": f"eq.{user_id}"},
-            headers=_supabase_headers(key),
-            timeout=15,
-        )
-        return resp.status_code in (200, 204)
-    except Exception:
-        return False
+def _pull_settings_from_queues():
+    for q_url in QUEUE_URLS:
+        try:
+            resp = requests.get(f"{q_url}/settings", headers=_q_headers(), timeout=8)
+            if resp.status_code == 200:
+                data = resp.json()
+                with STATE_LOCK:
+                    if data.get("api_keys") and not RUNTIME_API_KEYS:
+                        RUNTIME_API_KEYS.extend(data["api_keys"])
+                    if data.get("allowed_users"):
+                        RUNTIME_ALLOWED_USERS.update(data["allowed_users"])
+                    if data.get("chunk_workers"):
+                        global CURRENT_MAX_WORKERS
+                        CURRENT_MAX_WORKERS = max(MIN_WORKERS, min(MAX_WORKERS, int(data["chunk_workers"])))
+                if RUNTIME_API_KEYS:
+                    break
+        except Exception:
+            pass
 
 
 def _env_allowed_user_ids() -> Set[str]:
@@ -159,50 +125,28 @@ def _parse_user_ids(raw_text: str) -> List[str]:
     return ids
 
 
+def _parse_keys_raw(raw_text: str) -> List[str]:
+    parsed: List[str] = []
+    for part in re.split(r"[,\n;]+", (raw_text or "").strip()):
+        cleaned = part.strip()
+        if cleaned and cleaned not in parsed:
+            parsed.append(cleaned)
+    return parsed
+
+
 def _get_allowed_user_ids() -> Set[str]:
     owner_id = _get_owner_id()
-    users: Set[str] = _env_allowed_user_ids()
-
-    sb_users = _fetch_supabase_users()
-    with _ALLOWED_USERS_LOCK:
-        if sb_users is not None:
-            _RUNTIME_ALLOWED_USERS.clear()
-            _RUNTIME_ALLOWED_USERS.update(sb_users)
-        users.update(_RUNTIME_ALLOWED_USERS)
-
+    users = _env_allowed_user_ids()
+    with STATE_LOCK:
+        users.update(RUNTIME_ALLOWED_USERS)
     if owner_id:
         users.add(owner_id)
     return users
 
 
-def _allow_users_runtime(user_ids: List[str], added_by: str = "") -> Set[str]:
-    _upsert_supabase_users(user_ids, added_by=added_by)
-    with _ALLOWED_USERS_LOCK:
-        for uid in user_ids:
-            _RUNTIME_ALLOWED_USERS.add(uid)
-    return _get_allowed_user_ids()
-
-
-def _remove_user_runtime(user_id: str) -> tuple[bool, Set[str]]:
-    owner_id = _get_owner_id()
-    clean_uid = (user_id or "").strip()
-    if not clean_uid or (owner_id and clean_uid == owner_id):
-        return False, _get_allowed_user_ids()
-
-    _delete_supabase_user(clean_uid)
-    with _ALLOWED_USERS_LOCK:
-        was_in_runtime = clean_uid in _RUNTIME_ALLOWED_USERS
-        _RUNTIME_ALLOWED_USERS.discard(clean_uid)
-
-    still_in_env = clean_uid in _env_allowed_user_ids()
-    removed = (was_in_runtime or True) and not still_in_env
-    return removed, _get_allowed_user_ids()
-
-
 def _is_user_allowed(uid: Optional[str]) -> bool:
-    allowed = _get_allowed_user_ids()
     clean_uid = (uid or "").strip()
-    return bool(allowed and clean_uid and clean_uid in allowed)
+    return bool(clean_uid and clean_uid in _get_allowed_user_ids())
 
 
 def _is_owner(uid: Optional[str]) -> bool:
@@ -211,67 +155,28 @@ def _is_owner(uid: Optional[str]) -> bool:
     return bool(owner_id and clean_uid and clean_uid == owner_id)
 
 
-def _get_current_workers() -> int:
-    url, key = _supabase_config()
-    if url and key:
+def _get_aggregated_stats() -> dict:
+    totals = {"active_vps": 0, "active_jobs": 0, "pending_chunks": 0, "healthy_queues": 0}
+    for q_url in QUEUE_URLS:
         try:
-            resp = requests.get(
-                f"{url}/rest/v1/bot_settings",
-                params={"key": "eq.chunk_workers", "select": "value"},
-                headers=_supabase_headers(key),
-                timeout=10,
-            )
-            if resp.status_code == 200 and resp.json():
-                val = int(resp.json()[0]["value"])
-                with WORKERS_LOCK:
-                    global CURRENT_MAX_WORKERS
-                    CURRENT_MAX_WORKERS = max(MIN_WORKERS, min(MAX_WORKERS, val))
+            resp = requests.get(f"{q_url}/", timeout=6)
+            if resp.status_code == 200:
+                data = resp.json()
+                totals["healthy_queues"] += 1
+                totals["active_vps"] += int(data.get("active_vps", 0))
+                totals["active_jobs"] += int(data.get("active_jobs", 0))
+                totals["pending_chunks"] += int(data.get("pending_chunks", 0))
         except Exception:
             pass
-    with WORKERS_LOCK:
-        return CURRENT_MAX_WORKERS
+    return totals
 
 
-def _set_current_workers(val: int) -> int:
-    clamped = max(MIN_WORKERS, min(MAX_WORKERS, int(val)))
-    with WORKERS_LOCK:
-        global CURRENT_MAX_WORKERS
-        CURRENT_MAX_WORKERS = clamped
-    url, key = _supabase_config()
-    if url and key:
+def _clear_all_queues():
+    for q_url in QUEUE_URLS:
         try:
-            requests.post(
-                f"{url}/rest/v1/bot_settings",
-                params={"on_conflict": "key"},
-                headers=_supabase_headers(key),
-                json=[{"key": "chunk_workers", "value": str(clamped)}],
-                timeout=10,
-            )
+            requests.post(f"{q_url}/clear", headers=_q_headers(), timeout=10)
         except Exception:
             pass
-    return clamped
-
-
-def _get_vps_health_summary() -> tuple[int, int, int]:
-    url, key = _supabase_config()
-    if not url or not key:
-        return 0, 0, 0
-    try:
-        resp = requests.get(
-            f"{url}/rest/v1/vps_health_summary",
-            headers=_supabase_headers(key),
-            timeout=10,
-        )
-        if resp.status_code == 200 and resp.json():
-            row = resp.json()[0]
-            return (
-                int(row.get("active_workers", 0)),
-                int(row.get("dead_workers", 0)),
-                int(row.get("total_processed_chunks", 0)),
-            )
-    except Exception:
-        pass
-    return 0, 0, 0
 
 
 def _get_user_voice(uid: str) -> str:
@@ -292,57 +197,9 @@ def _set_user_voice(uid: str, voice_key: str) -> str:
 def _cleanup_pending_uploads():
     now = time.time()
     with PENDING_LOCK:
-        expired = [
-            token for token, item in PENDING_UPLOADS.items()
-            if now - item.get("created_at", now) > PENDING_TTL_SECONDS
-        ]
-        for token in expired:
-            del PENDING_UPLOADS[token]
-
-
-def _get_supabase_queue_stats() -> tuple[int, int]:
-    url, key = _supabase_config()
-    if not url or not key:
-        return 0, 0
-    try:
-        jobs_resp = requests.get(
-            f"{url}/rest/v1/tts_jobs",
-            params={"select": "id,total_chunks,completed_chunks"},
-            headers=_supabase_headers(key),
-            timeout=10,
-        )
-        if jobs_resp.status_code == 200:
-            jobs = jobs_resp.json()
-            pending_chunks = sum(
-                max(0, int(j.get("total_chunks", 0)) - int(j.get("completed_chunks", 0)))
-                for j in jobs
-            )
-            return len(jobs), pending_chunks
-    except Exception:
-        pass
-    return 0, 0
-
-
-def _clear_supabase_queue() -> bool:
-    url, key = _supabase_config()
-    if not url or not key:
-        return False
-    try:
-        requests.delete(
-            f"{url}/rest/v1/tts_chunks",
-            params={"status": "neq.none"},
-            headers=_supabase_headers(key),
-            timeout=15,
-        )
-        requests.delete(
-            f"{url}/rest/v1/tts_jobs",
-            params={"status": "neq.none"},
-            headers=_supabase_headers(key),
-            timeout=15,
-        )
-        return True
-    except Exception:
-        return False
+        expired = [t for t, item in PENDING_UPLOADS.items() if now - item.get("created_at", now) > PENDING_TTL_SECONDS]
+        for t in expired:
+            del PENDING_UPLOADS[t]
 
 
 def _send_telegram_message(chat_id: str, text: str):
@@ -352,7 +209,7 @@ def _send_telegram_message(chat_id: str, text: str):
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
             json={"chat_id": chat_id, "text": text[:4000]},
-            timeout=20,
+            timeout=15,
         )
     except Exception:
         pass
@@ -366,10 +223,7 @@ def _send_voice_choice_prompt(chat_id: str, token: str, filename: str, char_coun
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
             json={
                 "chat_id": chat_id,
-                "text": (
-                    f"File: {filename} ({char_count} chars)\n"
-                    "Is episode ke liye kaun si voice chahiye?"
-                ),
+                "text": f"File: {filename} ({char_count} chars)\nIs episode ke liye kaun si voice chahiye?",
                 "reply_markup": {
                     "inline_keyboard": [
                         [
@@ -380,16 +234,12 @@ def _send_voice_choice_prompt(chat_id: str, token: str, filename: str, char_coun
                             {"text": "Tiger 2", "callback_data": f"pickvoice|{token}|tiger_2"},
                             {"text": "Pankaj Jeena", "callback_data": f"pickvoice|{token}|pankaj_jeena"},
                         ],
-                        [
-                            {"text": "Arpit", "callback_data": f"pickvoice|{token}|arpit"},
-                        ],
-                        [
-                            {"text": "Queue All Pending (Current Voice)", "callback_data": f"queueall|{token}"},
-                        ],
+                        [{"text": "Arpit", "callback_data": f"pickvoice|{token}|arpit"}],
+                        [{"text": "Queue All Pending (Current Voice)", "callback_data": f"queueall|{token}"}],
                     ]
                 },
             },
-            timeout=20,
+            timeout=15,
         )
     except Exception:
         pass
@@ -402,7 +252,7 @@ def _answer_callback(callback_query_id: str, text: str):
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
             json={"callback_query_id": callback_query_id, "text": text[:200]},
-            timeout=15,
+            timeout=10,
         )
     except Exception:
         pass
@@ -414,24 +264,14 @@ def _edit_message_text(chat_id: str, message_id: int, text: str):
     try:
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-            json={
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": text[:4000],
-            },
-            timeout=20,
+            json={"chat_id": chat_id, "message_id": message_id, "text": text[:4000]},
+            timeout=15,
         )
     except Exception:
         pass
 
 
-def _enqueue_episode_to_supabase(
-    owner_uid: str,
-    text: str,
-    filename: str,
-    voice_key: str,
-    notify_chat_id: str,
-) -> dict:
+def _enqueue_to_queue_vps(text: str, filename: str, voice_key: str, notify_chat_id: str) -> dict:
     cleaned_text = (text or "").strip()
     if not cleaned_text:
         raise ValueError("Script text is empty.")
@@ -442,11 +282,7 @@ def _enqueue_episode_to_supabase(
 
     chunks = split_text_into_chunks(cleaned_text)
     if not chunks:
-        raise ValueError("No speakable text found after cleaning.")
-
-    url, key = _supabase_config()
-    if not url or not key:
-        raise RuntimeError("SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing.")
+        raise ValueError("No speakable text found.")
 
     raw_name = os.path.basename((filename or "episode.txt").strip())
     if not raw_name.lower().endswith(".txt"):
@@ -454,60 +290,35 @@ def _enqueue_episode_to_supabase(
     base_name = os.path.splitext(raw_name)[0] or "episode"
     output_filename = f"{base_name}_{voice_key}.mp3"
 
-    job_resp = requests.post(
-        f"{url}/rest/v1/tts_jobs",
-        headers=_supabase_headers(key, prefer="return=representation"),
+    order_num = int(time.time() * 1000) % 10000000
+    target_q = _active_primary_queue()
+    q_idx = QUEUE_URLS.index(target_q) + 1
+
+    resp = requests.post(
+        f"{target_q}/enqueue",
+        headers=_q_headers(),
         json={
-            "owner_uid": str(owner_uid),
+            "order_num": order_num,
             "source_filename": raw_name,
             "output_filename": output_filename,
-            "voice_key": voice_key,
             "voice_label": voice_cfg["label"],
             "voice_id": voice_cfg["id"],
             "script_text": cleaned_text,
             "notify_chat_id": str(notify_chat_id),
-            "status": "pending",
-            "total_chunks": len(chunks),
-            "completed_chunks": 0,
+            "bot_token": BOT_TOKEN,
+            "channel_id": CHANNEL_ID,
+            "chunks": chunks,
         },
         timeout=20,
     )
-    if job_resp.status_code not in (200, 201):
-        raise RuntimeError(f"Supabase job insert failed ({job_resp.status_code}): {job_resp.text[:200]}")
+    if resp.status_code != 200:
+        raise RuntimeError(f"Queue-{q_idx} error ({resp.status_code}): {resp.text[:150]}")
 
-    job_row = job_resp.json()[0]
-    job_id = job_row["id"]
-    order_num = job_row["order_num"]
-
-    chunk_rows = [
-        {
-            "job_id": job_id,
-            "job_order": order_num,
-            "chunk_index": idx,
-            "chunk_text": chunk_text,
-            "voice_id": voice_cfg["id"],
-            "status": "pending",
-        }
-        for idx, chunk_text in enumerate(chunks)
-    ]
-
-    chunk_resp = requests.post(
-        f"{url}/rest/v1/tts_chunks",
-        headers=_supabase_headers(key, prefer="return=minimal"),
-        json=chunk_rows,
-        timeout=30,
-    )
-    if chunk_resp.status_code not in (200, 201, 204):
-        raise RuntimeError(f"Supabase chunks insert failed ({chunk_resp.status_code}): {chunk_resp.text[:200]}")
-
-    jobs_count, _ = _get_supabase_queue_stats()
     return {
         "order": order_num,
+        "queue_label": f"Queue-{q_idx}",
         "source_filename": raw_name,
-        "filename": output_filename,
-        "characters": len(cleaned_text),
         "chunks": len(chunks),
-        "queue_size": jobs_count,
     }
 
 
@@ -517,8 +328,7 @@ def _handle_telegram_update(update: dict):
     callback = update.get("callback_query")
     if callback:
         cb_id = str(callback.get("id", ""))
-        from_user = callback.get("from", {})
-        uid = str(from_user.get("id", ""))
+        uid = str(callback.get("from", {}).get("id", ""))
         cb_msg = callback.get("message") or {}
         chat_id = str(cb_msg.get("chat", {}).get("id", ""))
         message_id = cb_msg.get("message_id")
@@ -533,33 +343,23 @@ def _handle_telegram_update(update: dict):
             _, token, chosen_voice = parts
             with PENDING_LOCK:
                 pending = PENDING_UPLOADS.pop(token, None)
-
             if not pending:
                 _answer_callback(cb_id, "Prompt expire ya pehle hi queue ho chuka hai.")
                 return
-
             if pending.get("owner_uid") != uid:
                 with PENDING_LOCK:
                     PENDING_UPLOADS[token] = pending
-                _answer_callback(cb_id, "Sirf jisne file bheji hai wahi voice choose kar sakta hai.")
+                _answer_callback(cb_id, "Sirf file bhejne wala user voice choose kar sakta hai.")
                 return
-
             try:
                 _set_user_voice(uid, chosen_voice)
-                job = _enqueue_episode_to_supabase(
-                    owner_uid=uid,
-                    text=pending["text"],
-                    filename=pending["filename"],
-                    voice_key=chosen_voice,
-                    notify_chat_id=chat_id,
-                )
-                _answer_callback(cb_id, f"Queued with {VOICES[chosen_voice]['label']}")
+                job = _enqueue_to_queue_vps(pending["text"], pending["filename"], chosen_voice, chat_id)
+                _answer_callback(cb_id, f"Routed to {job['queue_label']}")
                 _edit_message_text(
                     chat_id,
                     message_id,
-                    f"Queued #{job['order']}: {job['source_filename']}\n"
-                    f"Voice: {VOICES[chosen_voice]['label']} | Chars: {job['characters']} | "
-                    f"Chunks: {job['chunks']} | Multi-VPS Workers Active",
+                    f"Queued #{job['order']} ({job['queue_label']}): {job['source_filename']}\n"
+                    f"Voice: {VOICES[chosen_voice]['label']} | Chunks: {job['chunks']}",
                 )
             except Exception as exc:
                 _answer_callback(cb_id, "Queue error")
@@ -569,43 +369,23 @@ def _handle_telegram_update(update: dict):
         if len(parts) == 2 and parts[0] == "queueall":
             _, token = parts
             chosen_voice = _get_user_voice(uid)
-            queued_jobs = []
-            total_chunks = 0
-
             with PENDING_LOCK:
-                if token not in PENDING_UPLOADS:
-                    _answer_callback(cb_id, "Prompt expire ya pehle hi queue ho chuka hai.")
+                if token not in PENDING_UPLOADS or PENDING_UPLOADS[token].get("owner_uid") != uid:
+                    _answer_callback(cb_id, "Prompt invalid ya expire ho chuka hai.")
                     return
-                if PENDING_UPLOADS[token].get("owner_uid") != uid:
-                    _answer_callback(cb_id, "Sirf file bhejne wala user queue kar sakta hai.")
-                    return
+                user_tokens = [k for k, v in PENDING_UPLOADS.items() if v.get("owner_uid") == uid]
+                items = [PENDING_UPLOADS.pop(t) for t in user_tokens]
 
-                user_tokens = [
-                    k for k, v in PENDING_UPLOADS.items()
-                    if v.get("owner_uid") == uid
-                ]
-                for t in user_tokens:
-                    item = PENDING_UPLOADS.pop(t)
-                    try:
-                        job = _enqueue_episode_to_supabase(
-                            owner_uid=uid,
-                            text=item["text"],
-                            filename=item["filename"],
-                            voice_key=chosen_voice,
-                            notify_chat_id=chat_id,
-                        )
-                        queued_jobs.append(job)
-                        total_chunks += job["chunks"]
-                    except Exception:
-                        pass
+            _answer_callback(cb_id, f"Routing {len(items)} files...")
+            queued_jobs = []
+            for item in items:
+                try:
+                    queued_jobs.append(_enqueue_to_queue_vps(item["text"], item["filename"], chosen_voice, chat_id))
+                except Exception:
+                    pass
 
-            if not queued_jobs:
-                _answer_callback(cb_id, "Koi pending file queue nahi ho saki.")
-                return
-
-            _answer_callback(cb_id, f"{len(queued_jobs)} files queued ({VOICES[chosen_voice]['label']})")
             summary_lines = [
-                f"- #{j['order']}: {j['source_filename']} ({j['chunks']} chunks)"
+                f"- #{j['order']} [{j['queue_label']}]: {j['source_filename']} ({j['chunks']} chunks)"
                 for j in queued_jobs[:12]
             ]
             if len(queued_jobs) > 12:
@@ -613,8 +393,7 @@ def _handle_telegram_update(update: dict):
             _edit_message_text(
                 chat_id,
                 message_id,
-                f"Queued {len(queued_jobs)} file(s) ({total_chunks} total chunks) with {VOICES[chosen_voice]['label']}:\n"
-                + "\n".join(summary_lines),
+                f"Queued {len(queued_jobs)} file(s) with {VOICES[chosen_voice]['label']}:\n" + "\n".join(summary_lines),
             )
         return
 
@@ -623,9 +402,7 @@ def _handle_telegram_update(update: dict):
         return
 
     chat_id = str(msg.get("chat", {}).get("id", ""))
-    from_user = msg.get("from", {})
-    uid = str(from_user.get("id", ""))
-
+    uid = str(msg.get("from", {}).get("id", ""))
     if not _is_user_allowed(uid):
         _send_telegram_message(chat_id, "Unauthorized: Your User ID is not allowed.")
         return
@@ -634,31 +411,19 @@ def _handle_telegram_update(update: dict):
     doc = msg.get("document")
 
     if text.startswith("/start") or text.startswith("/status"):
-        voice_now = _get_user_voice(uid)
-        jobs_cnt, chunks_cnt = _get_supabase_queue_stats()
-        active_vps, dead_vps, _ = _get_vps_health_summary()
+        st = _get_aggregated_stats()
+        with STATE_LOCK:
+            keys_cnt = len(RUNTIME_API_KEYS)
+            workers_per_vps = CURRENT_MAX_WORKERS
         header = (
-            f"Bot Ready (Ultra-Fast Distributed Mode)!\n"
-            f"Default Voice: {voice_now} | Active VPS: {active_vps} (Dead: {dead_vps}) | "
-            f"Per-VPS Workers: {_get_current_workers()}\n"
-            f"Active Jobs: {jobs_cnt} | Pending Chunks: {chunks_cnt}\n\n"
-            "Send .txt files (up to ~30 at a time)—har file par voice (Tiger / Super Yoddha / Tiger 2 / Pankaj Jeena / Arpit) choose karne ka option aayega aur MP3 yahin chat mein milega.\n"
-            "User Commands:\n"
-            "/voice tiger | super_yoddha | tiger_2 | pankaj_jeena | arpit\n"
-            "/status"
+            f"Bot Ready (VPS RAM Queue Cluster)!\n"
+            f"Queue VPS Online: {st['healthy_queues']}/{len(QUEUE_URLS)} | Active Worker VPS: {st['active_vps']}\n"
+            f"Per-VPS Threads: {workers_per_vps} | Active Jobs: {st['active_jobs']} | Pending Chunks: {st['pending_chunks']}\n"
+            f"Active API Keys: {keys_cnt} | Default Voice: {_get_user_voice(uid)}\n\n"
+            "Commands: /voice <name> | /status"
         )
         if _is_owner(uid):
-            header += (
-                "\n\nOwner Commands:\n"
-                "/allowuser <id1,id2,...>\n"
-                "/removeuser <id>\n"
-                "/users\n"
-                "/workers (health) | /workers <1-15>\n"
-                "/addkeys <k1,k2,...>\n"
-                "/replacekeys <k1,k2,...>\n"
-                "/keys\n"
-                "/clearqueue"
-            )
+            header += "\nOwner: /allowuser | /removeuser | /users | /workers <1-15> | /addkeys | /replacekeys | /keys | /clearqueue"
         _send_telegram_message(chat_id, header)
         return
 
@@ -674,167 +439,121 @@ def _handle_telegram_update(update: dict):
             _send_telegram_message(chat_id, str(exc))
         return
 
-    if text.startswith("/allowuser"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can allow users.")
-            return
+    if text.startswith("/allowuser") and _is_owner(uid):
         _, _, raw_ids = text.partition(" ")
         new_ids = _parse_user_ids(raw_ids)
         if not new_ids:
-            _send_telegram_message(chat_id, "Usage: /allowuser 123456789, 987654321")
+            _send_telegram_message(chat_id, "Usage: /allowuser 123456789")
             return
-        updated_users = _allow_users_runtime(new_ids, added_by=uid)
-        _send_telegram_message(
-            chat_id,
-            f"Allowed {len(new_ids)} user ID(s).\nTotal allowed users: {len(updated_users)}",
-        )
+        with STATE_LOCK:
+            RUNTIME_ALLOWED_USERS.update(new_ids)
+        _sync_settings_to_all_queues()
+        _send_telegram_message(chat_id, f"Allowed {len(new_ids)} user(s). Total: {len(_get_allowed_user_ids())}")
         return
 
-    if text.startswith("/removeuser"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can remove users.")
-            return
+    if text.startswith("/removeuser") and _is_owner(uid):
         parts = text.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip().isdigit():
             _send_telegram_message(chat_id, "Usage: /removeuser 123456789")
             return
         target_uid = parts[1].strip()
-        removed, updated_users = _remove_user_runtime(target_uid)
-        if not removed:
+        if target_uid == _get_owner_id():
+            _send_telegram_message(chat_id, "Cannot remove Owner ID.")
+            return
+        with STATE_LOCK:
+            RUNTIME_ALLOWED_USERS.discard(target_uid)
+        _sync_settings_to_all_queues()
+        _send_telegram_message(chat_id, f"Removed {target_uid}. Total allowed: {len(_get_allowed_user_ids())}")
+        return
+
+    if text.startswith("/users") and _is_owner(uid):
+        users_list = sorted(_get_allowed_user_ids())
+        _send_telegram_message(chat_id, f"Allowed Users ({len(users_list)}):\n" + "\n".join(f"- {u}" for u in users_list))
+        return
+
+    if text.startswith("/workers") and _is_owner(uid):
+        parts = text.split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip().isdigit():
+            st = _get_aggregated_stats()
+            with STATE_LOCK:
+                w_val = CURRENT_MAX_WORKERS
             _send_telegram_message(
                 chat_id,
-                "User not removed (either Owner ID or not in allowed list).",
+                f"Active Worker VPS: {st['active_vps']} | Per-VPS Threads: {w_val} | Pending Chunks: {st['pending_chunks']}",
             )
             return
+        clamped = max(MIN_WORKERS, min(MAX_WORKERS, int(parts[1].strip())))
+        with STATE_LOCK:
+            global CURRENT_MAX_WORKERS
+            CURRENT_MAX_WORKERS = clamped
+        _sync_settings_to_all_queues()
+        _send_telegram_message(chat_id, f"Per-VPS thread concurrency updated to {clamped} across all queues.")
+        return
+
+    if (text.startswith("/addkeys") or text.startswith("/replacekeys")) and _is_owner(uid):
+        cmd, _, raw_keys = text.partition(" ")
+        incoming = _parse_keys_raw(raw_keys)
+        if not incoming:
+            _send_telegram_message(chat_id, "Provide API keys after command.")
+            return
+        with STATE_LOCK:
+            if cmd.startswith("/replacekeys"):
+                RUNTIME_API_KEYS.clear()
+            for k in incoming:
+                if k not in RUNTIME_API_KEYS:
+                    RUNTIME_API_KEYS.append(k)
+            total_k = len(RUNTIME_API_KEYS)
+        _sync_settings_to_all_queues()
+        _send_telegram_message(chat_id, f"Keys updated & synced to {len(QUEUE_URLS)} Queue VPS(s). Total active keys: {total_k}")
+        return
+
+    if text.startswith("/keys") and _is_owner(uid):
+        with STATE_LOCK:
+            keys_copy = list(RUNTIME_API_KEYS)
         _send_telegram_message(
             chat_id,
-            f"Removed user {target_uid}.\nTotal allowed users: {len(updated_users)}",
+            f"Total active keys: {len(keys_copy)}\n" + (", ".join(mask_key(k) for k in keys_copy[:20]) or "None"),
         )
         return
 
-    if text.startswith("/users"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can view allowed users.")
-            return
-        users_list = sorted(_get_allowed_user_ids())
-        formatted = "\n".join(f"- {u}" for u in users_list) if users_list else "None"
-        _send_telegram_message(chat_id, f"Allowed Users ({len(users_list)}):\n{formatted}")
-        return
-
-    if text.startswith("/workers"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can manage workers.")
-            return
-        parts = text.split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].strip().isdigit():
-            active_vps, dead_vps, total_done = _get_vps_health_summary()
-            per_vps = _get_current_workers()
-            _send_telegram_message(
-                chat_id,
-                f"VPS Workers Health:\n"
-                f"• Active VPS: {active_vps}\n"
-                f"• Dead VPS: {dead_vps}\n"
-                f"• Per-VPS Chunk Limit: {per_vps}\n"
-                f"• Total Processed Chunks: {total_done}",
-            )
-            return
-        updated = _set_current_workers(int(parts[1].strip()))
-        _send_telegram_message(chat_id, f"All VPS per-node chunk workers updated to {updated}.")
-        return
-
-    if text.startswith("/addkeys") or text.startswith("/replacekeys"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can manage API keys.")
-            return
-        cmd, _, raw_keys = text.partition(" ")
-        if not raw_keys.strip():
-            _send_telegram_message(chat_id, "Provide one or more API keys after command.")
-            return
-        mode = "replace" if cmd.startswith("/replacekeys") else "add"
-        keys_now = set_runtime_api_keys(raw_keys, mode=mode, added_by=uid)
-        _send_telegram_message(chat_id, f"Keys {mode}d. Active keys: {len(keys_now)}")
-        return
-
-    if text.startswith("/keys"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can view keys.")
-            return
-        keys_now = get_api_keys()
-        masked_list = ", ".join(mask_key(k) for k in keys_now[:15])
-        _send_telegram_message(chat_id, f"Total active keys: {len(keys_now)}\n{masked_list}")
-        return
-
-    if text.startswith("/clearqueue"):
-        if not _is_owner(uid):
-            _send_telegram_message(chat_id, "Only Owner ID can clear queue.")
-            return
-        _clear_supabase_queue()
+    if text.startswith("/clearqueue") and _is_owner(uid):
+        _clear_all_queues()
         with PENDING_LOCK:
             PENDING_UPLOADS.clear()
-        _send_telegram_message(chat_id, "Supabase queue aur pending uploads clear kar diye gaye.")
+        _send_telegram_message(chat_id, "All Queue VPS memory cleared.")
         return
 
     if doc:
         file_name = doc.get("file_name") or "episode.txt"
-        lower_name = file_name.lower()
-        blocked_exts = (".mp3", ".mp4", ".wav", ".ogg", ".jpg", ".jpeg", ".png", ".pdf", ".zip", ".exe", ".apk")
-        if lower_name.endswith(blocked_exts):
-            _send_telegram_message(chat_id, "Please send a .txt script file.")
-            return
-
-        if not lower_name.endswith(".txt"):
+        if not file_name.lower().endswith(".txt"):
             file_name = f"{file_name}.txt"
-
         try:
-            file_id = doc["file_id"]
             info_resp = requests.get(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
-                params={"file_id": file_id},
-                timeout=20,
+                params={"file_id": doc["file_id"]},
+                timeout=15,
             ).json()
-            if not info_resp.get("ok"):
-                raise RuntimeError("Failed to get file info from Telegram.")
-
             file_path = info_resp["result"]["file_path"]
-            content_resp = requests.get(
-                f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",
-                timeout=30,
-            )
+            content_resp = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=25)
             script_text = content_resp.content.decode("utf-8", errors="replace").strip()
             if not script_text:
                 _send_telegram_message(chat_id, f"{file_name} is empty.")
                 return
-
             token = uuid.uuid4().hex[:12]
             with PENDING_LOCK:
-                PENDING_UPLOADS[token] = {
-                    "owner_uid": uid,
-                    "filename": file_name,
-                    "text": script_text,
-                    "created_at": time.time(),
-                }
+                PENDING_UPLOADS[token] = {"owner_uid": uid, "filename": file_name, "text": script_text, "created_at": time.time()}
             _send_voice_choice_prompt(chat_id, token, file_name, len(script_text))
         except Exception as exc:
-            _send_telegram_message(chat_id, f"Queue error for {file_name}: {exc}")
-
-
-def _clear_webhook_if_any():
-    if not BOT_TOKEN:
-        return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook",
-            params={"drop_pending_updates": False},
-            timeout=15,
-        )
-    except Exception:
-        pass
+            _send_telegram_message(chat_id, f"Error for {file_name}: {exc}")
 
 
 def _telegram_poller_loop():
     if not BOT_TOKEN:
         return
-    _clear_webhook_if_any()
+    try:
+        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook", params={"drop_pending_updates": False}, timeout=10)
+    except Exception:
+        pass
     offset = 0
     while True:
         try:
@@ -843,22 +562,21 @@ def _telegram_poller_loop():
                 params={"offset": offset, "timeout": 25},
                 timeout=35,
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("ok"):
-                    for upd in data.get("result", []):
-                        offset = upd["update_id"] + 1
-                        _handle_telegram_update(upd)
+            if resp.status_code == 200 and resp.json().get("ok"):
+                for upd in resp.json().get("result", []):
+                    offset = upd["update_id"] + 1
+                    threading.Thread(target=_handle_telegram_update, args=(upd,), daemon=True).start()
             else:
-                time.sleep(3)
+                time.sleep(2)
         except Exception:
-            time.sleep(3)
+            time.sleep(2)
 
 
 def _ensure_background_services():
     global BOT_POLLER_STARTED
     with STARTED_LOCK:
         if BOT_TOKEN and not BOT_POLLER_STARTED:
+            _pull_settings_from_queues()
             threading.Thread(target=_telegram_poller_loop, daemon=True).start()
             BOT_POLLER_STARTED = True
 
@@ -871,14 +589,23 @@ def on_startup():
 @app.get("/")
 def health():
     _ensure_background_services()
-    jobs_cnt, chunks_cnt = _get_supabase_queue_stats()
-    active_vps, dead_vps, _ = _get_vps_health_summary()
+    st = _get_aggregated_stats()
     return {
         "status": "ok",
-        "mode": "distributed_master",
-        "active_vps": active_vps,
-        "dead_vps": dead_vps,
-        "active_jobs": jobs_cnt,
-        "pending_chunks": chunks_cnt,
-        "active_keys": len(get_api_keys()),
+        "mode": "multi_queue_master",
+        "queues_online": f"{st['healthy_queues']}/{len(QUEUE_URLS)}",
+        "active_workers": st["active_vps"],
+    }
+
+
+@app.get("/config")
+def get_worker_config(x_config_secret: str = Header(default=""), worker_id: str = ""):
+    if not CONFIG_SECRET or x_config_secret != CONFIG_SECRET:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not QUEUE_URLS:
+        raise HTTPException(status_code=503, detail="No Queue VPS configured")
+
+    return {
+        "queue_url": _active_primary_queue(),
+        "queue_secret": QUEUE_SECRET,
     }
