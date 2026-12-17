@@ -23,12 +23,6 @@ CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 CONFIG_SECRET = (os.getenv("CONFIG_SECRET") or "").strip()
 QUEUE_SECRET = (os.getenv("QUEUE_SECRET") or "").strip()
 
-QUEUE_URLS = [
-    u.strip().rstrip("/")
-    for u in (os.getenv("QUEUE_URLS") or os.getenv("QUEUE_URL") or "").split(",")
-    if u.strip()
-]
-
 MIN_WORKERS = 1
 MAX_WORKERS = 15
 DEFAULT_WORKERS = int(os.getenv("DEFAULT_MAX_WORKERS", "4"))
@@ -37,6 +31,11 @@ STATE_LOCK = threading.Lock()
 CURRENT_MAX_WORKERS = max(MIN_WORKERS, min(MAX_WORKERS, DEFAULT_WORKERS))
 RUNTIME_API_KEYS: List[str] = []
 RUNTIME_ALLOWED_USERS: Set[str] = set()
+
+# Dynamic Queue VPS Registry (auto-populated via /register_queue heartbeat)
+REGISTERED_QUEUES: Dict[str, dict] = {}
+QUEUE_REGISTRY_LOCK = threading.Lock()
+QUEUE_TTL_SECONDS = 90
 
 USER_VOICE_PREFS: Dict[str, str] = {}
 PREFS_LOCK = threading.Lock()
@@ -57,18 +56,27 @@ def _q_headers() -> dict:
     return {"X-Queue-Secret": QUEUE_SECRET, "Content-Type": "application/json"}
 
 
+def _get_live_queue_urls() -> List[str]:
+    now = time.time()
+    with QUEUE_REGISTRY_LOCK:
+        expired = [u for u, info in REGISTERED_QUEUES.items() if (now - info["last_seen"]) > QUEUE_TTL_SECONDS]
+        for u in expired:
+            del REGISTERED_QUEUES[u]
+        return list(REGISTERED_QUEUES.keys())
+
+
 def _active_primary_queue() -> str:
-    """Always use the first healthy Queue VPS so all workers focus on Ep 1 together."""
-    if not QUEUE_URLS:
-        raise RuntimeError("No QUEUE_URLS configured on Master Bot.")
-    for q_url in QUEUE_URLS:
+    live = _get_live_queue_urls()
+    if not live:
+        raise RuntimeError("No Queue VPS registered yet. Wait ~30s for Queue VPS heartbeat.")
+    for q_url in live:
         try:
             resp = requests.get(f"{q_url}/", timeout=3)
             if resp.status_code == 200:
                 return q_url
         except Exception:
             continue
-    return QUEUE_URLS[0]
+    return live[0]
 
 
 def _sync_settings_to_all_queues():
@@ -78,7 +86,7 @@ def _sync_settings_to_all_queues():
             "allowed_users": sorted(RUNTIME_ALLOWED_USERS),
             "chunk_workers": CURRENT_MAX_WORKERS,
         }
-    for q_url in QUEUE_URLS:
+    for q_url in _get_live_queue_urls():
         try:
             requests.post(f"{q_url}/settings", headers=_q_headers(), json=payload, timeout=8)
         except Exception as exc:
@@ -87,7 +95,7 @@ def _sync_settings_to_all_queues():
 
 def _pull_settings_from_queues():
     global CURRENT_MAX_WORKERS
-    for q_url in QUEUE_URLS:
+    for q_url in _get_live_queue_urls():
         try:
             resp = requests.get(f"{q_url}/settings", headers=_q_headers(), timeout=8)
             if resp.status_code == 200:
@@ -157,7 +165,7 @@ def _is_owner(uid: Optional[str]) -> bool:
 
 def _get_aggregated_stats() -> dict:
     totals = {"active_vps": 0, "active_jobs": 0, "pending_chunks": 0, "healthy_queues": 0}
-    for q_url in QUEUE_URLS:
+    for q_url in _get_live_queue_urls():
         try:
             resp = requests.get(f"{q_url}/", timeout=6)
             if resp.status_code == 200:
@@ -172,7 +180,7 @@ def _get_aggregated_stats() -> dict:
 
 
 def _clear_all_queues():
-    for q_url in QUEUE_URLS:
+    for q_url in _get_live_queue_urls():
         try:
             requests.post(f"{q_url}/clear", headers=_q_headers(), timeout=10)
         except Exception:
@@ -291,8 +299,9 @@ def _enqueue_to_queue_vps(text: str, filename: str, voice_key: str, notify_chat_
     output_filename = f"{base_name}_{voice_key}.mp3"
 
     order_num = int(time.time() * 1000) % 10000000
+    live = _get_live_queue_urls()
     target_q = _active_primary_queue()
-    q_idx = QUEUE_URLS.index(target_q) + 1
+    q_idx = (live.index(target_q) + 1) if target_q in live else 1
 
     resp = requests.post(
         f"{target_q}/enqueue",
@@ -413,12 +422,13 @@ def _handle_telegram_update(update: dict):
 
     if text.startswith("/start") or text.startswith("/status"):
         st = _get_aggregated_stats()
+        live_count = len(_get_live_queue_urls())
         with STATE_LOCK:
             keys_cnt = len(RUNTIME_API_KEYS)
             workers_per_vps = CURRENT_MAX_WORKERS
         header = (
-            f"Bot Ready (VPS RAM Queue Cluster)!\n"
-            f"Queue VPS Online: {st['healthy_queues']}/{len(QUEUE_URLS)} | Active Worker VPS: {st['active_vps']}\n"
+            f"Bot Ready (Self-Registered VPS RAM Queue Cluster)!\n"
+            f"Queue VPS Online: {st['healthy_queues']}/{live_count} | Active Worker VPS: {st['active_vps']}\n"
             f"Per-VPS Threads: {workers_per_vps} | Active Jobs: {st['active_jobs']} | Pending Chunks: {st['pending_chunks']}\n"
             f"Active API Keys: {keys_cnt} | Default Voice: {_get_user_voice(uid)}\n\n"
             "Commands: /voice <name> | /status"
@@ -504,7 +514,8 @@ def _handle_telegram_update(update: dict):
                     RUNTIME_API_KEYS.append(k)
             total_k = len(RUNTIME_API_KEYS)
         _sync_settings_to_all_queues()
-        _send_telegram_message(chat_id, f"Keys updated & synced to {len(QUEUE_URLS)} Queue VPS(s). Total active keys: {total_k}")
+        live_count = len(_get_live_queue_urls())
+        _send_telegram_message(chat_id, f"Keys updated & synced to {live_count} Queue VPS(s). Total active keys: {total_k}")
         return
 
     if text.startswith("/keys") and _is_owner(uid):
@@ -590,20 +601,40 @@ def on_startup():
 def health():
     _ensure_background_services()
     st = _get_aggregated_stats()
+    live_count = len(_get_live_queue_urls())
     return {
         "status": "ok",
-        "mode": "multi_queue_master",
-        "queues_online": f"{st['healthy_queues']}/{len(QUEUE_URLS)}",
+        "mode": "self_registered_queue_master",
+        "queues_online": f"{st['healthy_queues']}/{live_count}",
         "active_workers": st["active_vps"],
     }
+
+
+@app.post("/register_queue")
+def register_queue(payload: dict, x_config_secret: str = Header(default="")):
+    if not CONFIG_SECRET or x_config_secret != CONFIG_SECRET:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    q_url = (payload.get("queue_url") or "").strip().rstrip("/")
+    if not q_url:
+        raise HTTPException(status_code=400, detail="queue_url required")
+
+    with QUEUE_REGISTRY_LOCK:
+        is_new = q_url not in REGISTERED_QUEUES
+        REGISTERED_QUEUES[q_url] = {"last_seen": time.time()}
+
+    if is_new:
+        threading.Thread(target=_sync_settings_to_all_queues, daemon=True).start()
+
+    return {"ok": True, "registered_queues": len(REGISTERED_QUEUES)}
 
 
 @app.get("/config")
 def get_worker_config(x_config_secret: str = Header(default=""), worker_id: str = ""):
     if not CONFIG_SECRET or x_config_secret != CONFIG_SECRET:
         raise HTTPException(status_code=401, detail="Unauthorized")
-    if not QUEUE_URLS:
-        raise HTTPException(status_code=503, detail="No Queue VPS configured")
+    live = _get_live_queue_urls()
+    if not live:
+        raise HTTPException(status_code=503, detail="No Queue VPS registered yet")
 
     return {
         "queue_url": _active_primary_queue(),
